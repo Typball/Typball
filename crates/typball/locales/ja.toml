@@ -212,6 +212,7 @@ busy_cancel = "待つのをやめる"
 
 [status]
 ok = "OK"
+preparing_fonts = "システムのフォントを調べています… (終わるとプレビューが出ます)"
 diagram_committed = "入力中の文字を確定しました。もう一度操作してください"
 position = "{line} 行, {col} 桁"
 chars = "{n} 文字"

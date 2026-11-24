@@ -191,10 +191,13 @@ fn main() {
         None
     };
 
-    // システムフォントの検索は数百 ms かかるので、最初のプレビューを待たせないよう先に別スレッドで済ませる
+    // システムフォントの検索は時間がかかる (フォントファイルが OS のキャッシュに無いと数秒) ので、先に別スレッドで
+    // 始めておく。GUI スレッドはこれを待たない: 終わる前に Typst のプレビューを組もうとしたら見送り、
+    // 終わったときに組み直す (下の preview::watch_engine)。普段は前回の結果の控えを読むだけなので、すぐ終わる。
     // エディタ用の UDEV Gothic を、Typst からも使えるようにする (プレビューのフォントに選べる)。
-    // フォントの一覧を作る前 (下の warm_up より前) に渡す
+    // どちらもフォントの一覧を作る前 (下の warm_up より前) に渡す
     typball_core::add_embedded_fonts(&fonts::editor_font_data());
+    typball_core::set_font_cache(fonts::cache_path(), &fonts::cache_stamp());
     std::thread::spawn(typball_core::warm_up);
     // コードの色付け用の構文定義の読み込みも同様
     std::thread::spawn(mdhtml::warm_up);
@@ -226,6 +229,8 @@ fn main() {
         theme::init_ui(&loaded);
         // Typst の既定フォント (文書が #set text(font:) で指定しないときに使う)
         typball_core::set_default_text(&loaded.preview.font_face, loaded.preview.font_pt().into());
+        // フォントの一覧ができたら、それを待って見送っていたプレビューを組む
+        preview::watch_engine();
 
         // セッション (ウィンドウごとのタブの状態) の記録を始める。前回が中断された (落ちた・強制終了・
         // OS のシャットダウン) なら、そのときのウィンドウとタブを開き直し、保存されていなかった文書を戻す

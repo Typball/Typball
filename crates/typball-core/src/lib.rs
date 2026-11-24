@@ -4,6 +4,8 @@
 //! `#import "lib.typ"`) は、文書を保存してあればそのフォルダをプロジェクトのルートとしてディスクから読む
 //! (Typst の CLI で `--root` を付けないときと同じ。ルートの外は読めない)
 
+mod fontcache;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -71,10 +73,6 @@ pub struct FontFamily {
 }
 
 struct Engine {
-    /// 標準ライブラリ。既定のテキストフォント / サイズ (`set_default_text`) を変えると作り直す
-    library: Mutex<Arc<LazyHash<Library>>>,
-    /// 今のライブラリに入れた既定 (フォント名, pt)。変わっていなければ作り直さない
-    text_default: Mutex<(String, f64)>,
     fonts: FontStore,
     /// システムフォントのファミリー名 (名前順)
     system_families: Vec<FontFamily>,
@@ -145,7 +143,7 @@ impl Engine {
         self.files.lock().begin();
         Session {
             eng: self,
-            library: self.library.lock().clone(),
+            library: current_library(),
             main,
             root,
             prelude_chars,
@@ -302,16 +300,46 @@ fn build_library(font: &str, size_pt: f64) -> Library {
     lib
 }
 
-/// プレビュー (と PDF 書き出し) の既定のテキストフォントとサイズを設定する。文書側の `#set text` が優先する。
-/// 設定が変わったときだけライブラリを作り直す
-pub fn set_default_text(font: &str, size_pt: f64) {
-    let eng = engine();
-    let mut current = eng.text_default.lock();
-    if current.0 == font && current.1 == size_pt {
-        return;
+/// 標準ライブラリと、そこに入れた既定のテキストフォント / サイズ
+struct LibraryState {
+    font: String,
+    size_pt: f64,
+    library: Arc<LazyHash<Library>>,
+}
+
+impl LibraryState {
+    fn new(font: &str, size_pt: f64) -> Self {
+        Self {
+            font: font.to_string(),
+            size_pt,
+            library: Arc::new(LazyHash::new(build_library(font, size_pt))),
+        }
     }
-    *current = (font.to_string(), size_pt);
-    *eng.library.lock() = Arc::new(LazyHash::new(build_library(font, size_pt)));
+}
+
+/// 今の標準ライブラリ。フォントの一覧 ([`Engine`]) とは別に持つ: 既定のフォントは起動時に GUI スレッドから
+/// 設定するので、[`engine`] の中に置くと、ウィンドウを出す前にシステムフォントの走査を待つことになる
+static LIBRARY: Mutex<Option<LibraryState>> = parking_lot::const_mutex(None);
+
+/// 今の標準ライブラリ (まだ無ければ Typst の既定で作る)
+fn current_library() -> Arc<LazyHash<Library>> {
+    LIBRARY
+        .lock()
+        .get_or_insert_with(|| LibraryState::new("", 0.0))
+        .library
+        .clone()
+}
+
+/// プレビュー (と PDF 書き出し) の既定のテキストフォントとサイズを設定する。文書側の `#set text` が優先する。
+/// 設定が変わったときだけライブラリを作り直す。フォントの一覧ができるのは待たない
+pub fn set_default_text(font: &str, size_pt: f64) {
+    let mut state = LIBRARY.lock();
+    let same = state
+        .as_ref()
+        .is_some_and(|s| s.font == font && s.size_pt == size_pt);
+    if !same {
+        *state = Some(LibraryState::new(font, size_pt));
+    }
 }
 
 impl World for Session<'_> {
@@ -407,6 +435,20 @@ fn extra_fonts() -> impl Iterator<Item = (Font, FontInfo)> {
     })
 }
 
+/// システムフォントの一覧の控えの置き場 ([`set_font_cache`])
+static FONT_CACHE: OnceLock<fontcache::Config> = OnceLock::new();
+
+/// システムフォントの一覧を `file` に控え、次の起動ではフォントファイルを開かずにそれを読むようにする
+/// (フォントの置き場のファイルが 1 つでも変われば調べ直す。[`fontcache`])。`app` はアプリの版で、
+/// 違う版が書いた控えは使わない。**最初のコンパイル ([`warm_up`] を含む) より前に** 1 回だけ呼ぶ。
+/// 呼ばなければ、毎回フォントファイルを全部調べる
+pub fn set_font_cache(file: impl Into<PathBuf>, app: &str) {
+    let _ = FONT_CACHE.set(fontcache::Config {
+        file: file.into(),
+        app: app.to_string(),
+    });
+}
+
 fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| {
         let mut fonts = FontStore::new();
@@ -414,7 +456,7 @@ fn engine() -> &'static Engine {
         fonts.extend(embedded_cjk());
         fonts.extend(embedded_cjk_alias());
         fonts.extend(extra_fonts());
-        let system: Vec<_> = typst_kit::fonts::system().collect();
+        let system = fontcache::system_fonts(FONT_CACHE.get());
         let mut families: BTreeMap<String, bool> = BTreeMap::new();
         for (_, info) in &system {
             let mono = families.entry(info.family.clone()).or_insert(false);
@@ -427,8 +469,6 @@ fn engine() -> &'static Engine {
         fonts.extend(system);
         let (_, main_id) = locate(None);
         Engine {
-            library: Mutex::new(Arc::new(LazyHash::new(build_library("", 0.0)))),
-            text_default: Mutex::new((String::new(), 0.0)),
             fonts,
             system_families,
             main: Mutex::new(Source::new(main_id, String::new())),
@@ -437,9 +477,18 @@ fn engine() -> &'static Engine {
     })
 }
 
-/// フォント検索などの初期化を先に済ませる (任意)。
+/// フォント検索などの初期化を先に済ませる (任意)。終わるまで戻らない (別のスレッドが初期化中なら、それを待つ)
 pub fn warm_up() {
     let _ = engine();
+}
+
+/// フォントの一覧ができていて、待たされずにコンパイルできるか。
+///
+/// コンパイル ([`compile_doc`] など) と [`system_font_families`] は、一覧ができるまで呼び出したスレッドを
+/// 止める。システムフォントの走査は、フォントファイルが OS のキャッシュに無いと数秒かかるので、GUI スレッドは
+/// これが false の間はコンパイルを見送り、[`warm_up`] を別スレッドで呼んで、戻ってきたら組み直す
+pub fn is_ready() -> bool {
+    ENGINE.get().is_some()
 }
 
 /// システムにあるフォントファミリー (名前順)。最初の呼び出しでは検索が終わるまで待つ

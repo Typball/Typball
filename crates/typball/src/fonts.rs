@@ -39,6 +39,24 @@ pub fn editor_font_file(name: &str) -> Option<&'static [u8]> {
         .map(|(_, data)| *data)
 }
 
+/// システムフォントの一覧の控え (typball-core の fontcache)。設定フォルダに置く
+const CACHE_FILE_NAME: &str = "FontCache.json";
+
+/// システムフォントの一覧の控えの置き場 (設定ファイルと同じフォルダ。ポータブル構成なら実行ファイルの隣)
+pub fn cache_path() -> std::path::PathBuf {
+    crate::settings::dir().join(CACHE_FILE_NAME)
+}
+
+/// 控えを書いたアプリの版 (違う版の控えは使わず、調べ直す。Typst が変わるとフォントの情報の中身が変わりうる)
+pub fn cache_stamp() -> String {
+    format!(
+        "{} {} {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("TYPBALL_COMMIT"),
+        env!("TYPBALL_COMMIT_TIME")
+    )
+}
+
 /// 登録する全フォント (ファイル名, データ)。Noto Sans JP の並びは typball-core の embedded_font_data と同じ
 fn all_fonts() -> impl Iterator<Item = (&'static str, &'static [u8])> {
     const NOTO_NAMES: [&str; 2] = ["NotoSansJP-Regular.otf", "NotoSansJP-Bold.otf"];

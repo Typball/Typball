@@ -3317,7 +3317,10 @@ name = "typball-core"
 version = "0.1.0"
 dependencies = [
  "comemo",
+ "dirs",
  "parking_lot",
+ "serde",
+ "serde_json",
  "typst",
  "typst-kit",
  "typst-layout",

@@ -89,6 +89,45 @@ fn darken(rgba: &mut [u8]) {
     }
 }
 
+thread_local! {
+    /// フォントの一覧ができるのを待って、組むのを見送ったプレビューがある ([`engine_pending`])
+    static WAITING_FOR_ENGINE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Typst のフォントの一覧がまだできていなければ true を返す (ステータスバーにその旨を出す)。
+/// 呼び出し側はコンパイルせずに戻る。一覧ができたら [`engine_ready`] が組み直す。
+///
+/// 一覧ができる前にコンパイルすると、できるまで GUI スレッドが止まる。システムフォントの走査は、
+/// フォントファイルが OS のキャッシュに無いと数秒かかるので、その間ウィンドウが固まってしまう
+/// (起動時は、ウィンドウを出すのも遅れる)。普段は控え (FontCache.json) があるので、すぐできている
+pub fn engine_pending(frame: &Frame) -> bool {
+    if typball_core::is_ready() {
+        return false;
+    }
+    WAITING_FOR_ENGINE.set(true);
+    frame.set_status_text(&tr("status.preparing_fonts"), 0);
+    true
+}
+
+/// フォントの一覧ができた (GUI スレッド): 見送っていたプレビューを組む
+pub fn engine_ready() {
+    if WAITING_FOR_ENGINE.replace(false) {
+        crate::window::rerender_typst();
+        crate::viewer::rerender_all_typst();
+    }
+}
+
+/// フォントの一覧ができるのを別スレッドで待ち、できたら GUI スレッドで [`engine_ready`] を呼ぶ。
+/// アプリの初期化が済んでから (GUI スレッドへ渡せるようになってから) 1 回呼ぶ
+pub fn watch_engine() {
+    std::thread::spawn(|| {
+        typball_core::warm_up();
+        wxdragon::call_after(Box::new(engine_ready));
+        // call_after の中身はアイドル時に実行されるので、何も起きていないアプリを起こす
+        wxdragon::wake_up_idle();
+    });
+}
+
 /// 1 回のコンパイルの結果 (コンソールペインに出す)
 pub struct Report {
     pub ok: bool,

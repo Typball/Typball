@@ -212,6 +212,7 @@ busy_cancel = "Stop waiting"
 
 [status]
 ok = "OK"
+preparing_fonts = "Looking up the system fonts… (the preview appears when this finishes)"
 diagram_committed = "The text being typed was applied. Repeat the operation"
 position = "Ln {line}, Col {col}"
 chars = "{n} chars"

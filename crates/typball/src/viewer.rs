@@ -251,6 +251,12 @@ impl Viewer {
 
     /// 今のテキストを描く
     fn render(&self) {
+        // Typst (図も Typst で描く): フォントの一覧がまだできていなければ見送る
+        // (できたら rerender_all_typst で組み直しに来る)
+        if matches!(self.content, Content::Typst(_)) && crate::preview::engine_pending(&self.frame)
+        {
+            return;
+        }
         let text = self.text.borrow().clone();
         match &self.content {
             Content::Typst(view) if self.doc.borrow().filetype.is_diagram() => {
@@ -358,6 +364,17 @@ pub fn rerender_typst() {
     let viewers: Vec<Rc<Viewer>> = VIEWERS.with(|v| v.borrow().clone());
     for viewer in viewers {
         if viewer.doc.borrow().filetype == FileType::Typ {
+            viewer.render();
+        }
+    }
+}
+
+/// Typst で描くプレビューウィンドウ (Typst の文書と図) をすべて組み直す
+/// (フォントの一覧ができて、見送っていたプレビューを組むとき)
+pub fn rerender_all_typst() {
+    let viewers: Vec<Rc<Viewer>> = VIEWERS.with(|v| v.borrow().clone());
+    for viewer in viewers {
+        if matches!(viewer.content, Content::Typst(_)) {
             viewer.render();
         }
     }

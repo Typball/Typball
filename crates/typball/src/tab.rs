@@ -1293,6 +1293,10 @@ impl Tab {
         if !filetype.has_preview() || self.large.get() {
             return;
         }
+        // Typst: フォントの一覧がまだできていなければ見送る (できたら rerender_typst で組み直しに来る)
+        if filetype == FileType::Typ && crate::preview::engine_pending(&self.host.frame) {
+            return;
+        }
         let text = self.text();
         let started = std::time::Instant::now();
         match self.active_content(Pane::Preview) {
