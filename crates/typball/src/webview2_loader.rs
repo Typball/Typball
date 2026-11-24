@@ -26,6 +26,8 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::win32::wide;
+
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HMODULE, S_OK};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
@@ -72,10 +74,6 @@ pub struct Runtime {
     pub version: String,
     /// 固定版 (アプリが同梱する方式) か
     pub embedded: bool,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn from_wide_ptr(ptr: *const u16) -> Option<String> {
@@ -168,7 +166,7 @@ fn read_registry_string(root: HKEY, sub_key: &str, value: &str) -> Option<String
 
 /// ファイルのバージョン情報 ("131.0.2903.70") を読む (固定版ランタイム用)
 fn file_version(path: &Path) -> Option<String> {
-    let path_w = wide(&path.to_string_lossy());
+    let path_w = wide(path);
     // SAFETY: Win32 のバージョン情報 API を、十分な大きさのバッファで呼ぶ
     unsafe {
         let mut handle = 0u32;
@@ -262,7 +260,7 @@ fn load_internal(runtime: &Runtime) -> Option<CreateInternal> {
     let module: HMODULE = match guard.as_ref() {
         Some((path, module)) if *path == runtime.dll => *module as HMODULE,
         _ => {
-            let path_w = wide(&runtime.dll.to_string_lossy());
+            let path_w = wide(&runtime.dll);
             // SAFETY: 有効なパス。ALTERED_SEARCH_PATH で DLL の隣にある依存 DLL も見つかる
             let module = unsafe {
                 LoadLibraryExW(

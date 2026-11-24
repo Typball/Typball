@@ -45,6 +45,7 @@ mod assoc;
 mod background;
 mod backup;
 mod diagram;
+mod dialogs;
 #[cfg(windows)]
 mod dnd_win;
 mod document;
@@ -90,6 +91,8 @@ mod viewer;
 mod webpreview;
 #[cfg(all(windows, target_env = "gnu"))]
 mod webview2_loader;
+#[cfg(windows)]
+mod win32;
 mod window;
 mod winplace;
 
@@ -222,7 +225,7 @@ fn main() {
         // 一度ライトで描いてから塗り直すのでちらつく)
         theme::init_ui(&loaded);
         // Typst の既定フォント (文書が #set text(font:) で指定しないときに使う)
-        typball_core::set_default_text(&loaded.preview.font_face, loaded.preview.font_size as f64);
+        typball_core::set_default_text(&loaded.preview.font_face, loaded.preview.font_pt().into());
 
         // セッション (ウィンドウごとのタブの状態) の記録を始める。前回が中断された (落ちた・強制終了・
         // OS のシャットダウン) なら、そのときのウィンドウとタブを開き直し、保存されていなかった文書を戻す
@@ -240,11 +243,15 @@ fn main() {
             None => open_at_startup(args.mode, args.files, &loaded),
         };
         // 古いセッションを片付ける (別スレッド)
-        session::prune(loaded.session.keep as usize);
+        session::prune(usize::try_from(loaded.session.keep).unwrap_or(usize::MAX));
         if let (Some(win), Some(e)) = (&win, load_error) {
-            win.borrow()
-                .frame
-                .set_status_text(&tr_args("status.settings_load_error", &[("error", &e)]), 0);
+            win.borrow().frame.set_status_text(
+                &tr_args(
+                    "status.settings_load_error",
+                    &[("backup", settings::BROKEN_FILE_NAME), ("error", &e)],
+                ),
+                0,
+            );
         }
         // 前回の更新で残ったダウンロードを片付け、間隔が空いていれば新しい版を確認する (別スレッド)
         std::thread::spawn(update::cleanup_downloads);

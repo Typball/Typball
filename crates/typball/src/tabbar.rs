@@ -223,10 +223,7 @@ impl TabBar {
             st.drag = None;
             st.press_close = None;
             st.selected = match st.selected {
-                Some(sel) if st.items.is_empty() => {
-                    let _ = sel;
-                    None
-                }
+                Some(_) if st.items.is_empty() => None,
                 Some(sel) if sel > index => Some(sel - 1),
                 Some(sel) if sel == index => Some(sel.min(st.items.len() - 1)),
                 other => other,

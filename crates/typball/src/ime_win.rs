@@ -25,10 +25,9 @@ use std::ffi::c_void;
 use wxdragon::prelude::*;
 
 use crate::scintilla;
+use crate::win32::{DefSubclassProc, Hwnd, RemoveWindowSubclass, SetWindowSubclass, WM_NCDESTROY};
 
-type Hwnd = *mut c_void;
 type Himc = *mut c_void;
-type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
 #[repr(C)]
 struct Point {
@@ -52,13 +51,6 @@ struct CompositionForm {
     area: Rect,
 }
 
-#[link(name = "comctl32")]
-extern "system" {
-    fn SetWindowSubclass(hwnd: Hwnd, pfn: SubclassProc, id: usize, ref_data: usize) -> i32;
-    fn RemoveWindowSubclass(hwnd: Hwnd, pfn: SubclassProc, id: usize) -> i32;
-    fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-}
-
 #[link(name = "imm32")]
 extern "system" {
     fn ImmGetContext(hwnd: Hwnd) -> Himc;
@@ -71,7 +63,6 @@ extern "system" {
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
-const WM_NCDESTROY: u32 = 0x0082;
 const WM_CHAR: u32 = 0x0102;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_ENDCOMPOSITION: u32 = 0x010E;

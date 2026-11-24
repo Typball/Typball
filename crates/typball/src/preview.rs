@@ -304,13 +304,7 @@ impl TypstView {
             self.go_to_page(self.current.get());
         }
         // 次に開くプレビューも同じ倍率で
-        let mut s = settings::get();
-        let value = zoom.to_setting();
-        if s.preview.typst_zoom != value {
-            s.preview.typst_zoom = value;
-            settings::set(s.clone());
-            let _ = s.save();
-        }
+        settings::update(|s| s.preview.typst_zoom = zoom.to_setting());
     }
 
     fn on_resized(&self) {

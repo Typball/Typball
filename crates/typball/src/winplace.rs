@@ -83,6 +83,14 @@ pub fn restore(frame: &Frame, saved: &settings::Window, position: Option<Point>)
 }
 
 fn place(frame: &Frame, saved: &settings::Window, position: Option<Point>) {
+    // 位置と大きさは設定ファイルやセッションの記録から来る (手で書ける)。極端な値のままだと、この先の
+    // 座標の足し算や DIP の換算が i32 をあふれる
+    let position = position.map(|p| Point::new(limit(p.x), limit(p.y)));
+    let saved_size = |value: Option<i32>, min: i32| value.map(|v| limit(v).max(min));
+    let (saved_width, saved_height) = (
+        saved_size(saved.width, MIN_WIDTH),
+        saved_size(saved.height, MIN_HEIGHT),
+    );
     let screens: Vec<Area> = Display::all()
         .map(|d| Area::from_rect(d.client_area()))
         .collect();
@@ -96,8 +104,8 @@ fn place(frame: &Frame, saved: &settings::Window, position: Option<Point>) {
     let (Some(home), false) = (home, screens.is_empty()) else {
         // モニターの情報が取れない (通常は起きない): 保存値をそのまま当てる
         let size = frame.from_dip(Size::new(
-            saved.width.unwrap_or(1000).max(MIN_WIDTH),
-            saved.height.unwrap_or(700).max(MIN_HEIGHT),
+            saved_width.unwrap_or(1000),
+            saved_height.unwrap_or(700),
         ));
         match position {
             Some(p) => frame.set_size_with_pos(p.x, p.y, size.width, size.height),
@@ -107,8 +115,8 @@ fn place(frame: &Frame, saved: &settings::Window, position: Option<Point>) {
     };
 
     let min = frame.from_dip(Size::new(MIN_WIDTH, MIN_HEIGHT));
-    let size = match (saved.width, saved.height) {
-        (Some(w), Some(h)) => frame.from_dip(Size::new(w.max(MIN_WIDTH), h.max(MIN_HEIGHT))),
+    let size = match (saved_width, saved_height) {
+        (Some(w), Some(h)) => frame.from_dip(Size::new(w, h)),
         _ => initial_size(home, min),
     };
     let size = cap_to_desktop(size, &desktop);
@@ -118,6 +126,15 @@ fn place(frame: &Frame, saved: &settings::Window, position: Option<Point>) {
     );
     let r = position_window(&screens, home, size, position, grab);
     frame.set_size_with_pos(r.x, r.y, r.w, r.h);
+}
+
+/// 座標や大きさとして扱う値の限度 (px。±100 万)。どんなモニターの並びよりずっと大きく、
+/// 足したり拡大率を掛けたりしても i32 に収まる
+const COORD_LIMIT: i32 = 1_000_000;
+
+/// 座標・大きさを [`COORD_LIMIT`] の範囲に丸める
+fn limit(value: i32) -> i32 {
+    value.clamp(-COORD_LIMIT, COORD_LIMIT)
 }
 
 /// 初回起動の大きさ: 作業領域の縦横 INITIAL_PERCENT % (最小サイズ未満にはしない)

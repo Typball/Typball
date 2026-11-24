@@ -24,6 +24,7 @@ use std::rc::Rc;
 
 use wxdragon::prelude::*;
 
+use crate::dialogs::error;
 use crate::filetype::FileType;
 use crate::i18n::{tr, tr_args};
 use crate::settings::{self, Export};
@@ -115,6 +116,10 @@ enum Group {
 const DPIS: [u32; 7] = [72, 96, 144, 150, 200, 300, 600];
 /// 全ページを 1 枚にまとめるときのページ間のすき間 (pt)
 const MERGE_GAP_PT: f64 = 10.0;
+/// 1 枚にまとめる PNG の画素数の上限 (2^28 = 約 2.7 億画素。A4 なら 144 dpi で約 130 ページ、
+/// 300 dpi で約 30 ページ、600 dpi で 7 ページ)。描く間は画素あたり 12 バイトほど使うので、この大きさで
+/// 3 GB ほどになる。メモリを確保できないとプロセスごと落ちる (未保存の文書を巻き込む) ので、手前で断る
+const MAX_MERGED_PIXELS: u64 = 1 << 28;
 
 /// 書き出す文書
 pub struct Source<'a> {
@@ -558,12 +563,7 @@ pub fn show(parent: &Frame, source: &Source) -> Option<String> {
                     .to_string(),
                 landscape: orientation.get_selection() == Some(1),
             };
-            let mut s = settings::get();
-            if s.export != export {
-                s.export = export.clone();
-                settings::set(s.clone());
-                let _ = s.save();
-            }
+            settings::update(|s| s.export = export.clone());
 
             let already_confirmed = confirmed.borrow().as_deref() == Some(out.as_path());
             match format {
@@ -732,7 +732,20 @@ fn export_typst(
             })?;
             vec![(out.to_path_buf(), pdf)]
         }
-        Format::Png => vec![(out.to_path_buf(), doc.png_merged(dpi, MERGE_GAP_PT)?)],
+        Format::Png => {
+            let (width, height) = doc.merged_size_px(dpi, MERGE_GAP_PT);
+            if width.saturating_mul(height) > MAX_MERGED_PIXELS {
+                return Err(tr_args(
+                    "export.png_too_large",
+                    &[
+                        ("width", &width.to_string()),
+                        ("height", &height.to_string()),
+                        ("pages", &doc.page_count().to_string()),
+                    ],
+                ));
+            }
+            vec![(out.to_path_buf(), doc.png_merged(dpi, MERGE_GAP_PT)?)]
+        }
         Format::Svg => vec![(out.to_path_buf(), doc.svg_merged(MERGE_GAP_PT).into_bytes())],
         Format::PngPages => {
             let pages = doc.png_pages(dpi)?;
@@ -790,22 +803,10 @@ fn confirm_overwrite(parent: &Dialog, files: &[PathBuf]) -> bool {
     } else {
         String::new()
     };
-    MessageDialog::builder(
+    crate::dialogs::confirm(
         parent,
         &tr_args("export.overwrite", &[("files", &format!("{list}{more}"))]),
-        "Typball",
     )
-    .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
-    .build()
-    .show_modal()
-        == ID_YES
-}
-
-fn error(parent: &Dialog, message: &str) {
-    MessageDialog::builder(parent, message, "Typball")
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
-        .build()
-        .show_modal();
 }
 
 #[cfg(test)]

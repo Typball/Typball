@@ -104,7 +104,7 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
     // タブ位置 (タブ幅ごとの桁) の示し方
     let (tab, tab_marks) = {
         let s = editor::settings_for(stc);
-        (s.editor.tab_width.clamp(1, 16), s.editor.ruler_tabs)
+        (s.editor.tab_cols(), s.editor.ruler_tabs)
     };
     let px = panel.from_dip_int(1).max(1);
     loop {
@@ -243,7 +243,7 @@ fn paint_gutter(panel: &Panel, stc: &StyledTextCtrl) {
         scintilla::doc_line_from_visible(stc, first_visible + scintilla::lines_on_screen(stc))
             .min(last_line);
 
-    let extra_top = editor::line_extra(stc, &crate::settings::get()).0;
+    let extra_top = editor::line_extra(stc, &settings).0;
     // 行の上端と段の数は、画面の何段目かから計算する。Scintilla に位置を聞く問い合わせ
     // (SCI_POINTYFROMPOSITION / SCI_WRAPCOUNT) は 1 回ごとに計測用の描画面を作るので遅い (marks.rs)
     let line_h = scintilla::text_height(stc, first_doc);

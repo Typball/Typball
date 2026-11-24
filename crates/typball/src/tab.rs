@@ -73,8 +73,14 @@ use crate::webpreview::{self, WebPreview};
 const MIN_PANE: i32 = 80;
 /// プレビューを組み直すまでの待ち時間 (ms)。連続する変更とサイズイベントをまとめる
 const RENDER_DELAY_MS: i32 = 20;
-/// ペインのヘッダのメニューの ID: PANE_MENU_BASE + ペイン番号 * 8 + 項目
-const PANE_MENU_BASE: i32 = wxdragon::id::ID_HIGHEST + 200;
+/// ペインのヘッダのメニューの ID: PANE_MENU_BASE + ペイン番号 * PANE_MENU_SLOTS + 項目
+pub const PANE_MENU_BASE: i32 = wxdragon::id::ID_HIGHEST + 200;
+/// ペイン 1 つぶんの ID の数 (項目は 0..=PANE_MENU_LAST_ITEM)
+const PANE_MENU_SLOTS: i32 = 8;
+/// ペインのメニューで使っている項目の番号の最大 (下の幅の切り替え)
+const PANE_MENU_LAST_ITEM: i32 = 6;
+/// ペインのメニューの ID の終わり (この ID は含まない)
+pub const PANE_MENU_END: i32 = PANE_MENU_BASE + Pane::ALL.len() as i32 * PANE_MENU_SLOTS;
 
 /// ステータスバーの欄: 0 = メッセージ, 1 = 種別, 2 = 行・桁, 3 = 文字数, 4 = 文字コード, 5 = 改行コード。
 /// 幅は DIP (-1 は残り全部)。ウィンドウを作った直後の幅で、文書を表示したら中身に合わせて右に詰める
@@ -646,8 +652,7 @@ impl Tab {
         };
 
         tab.bind_events();
-        for (i, strip) in tab.strips.iter().enumerate() {
-            let _ = i;
+        for strip in tab.strips.iter() {
             strip.on_click({
                 let tab = tab.clone();
                 move |id| {
@@ -1061,7 +1066,7 @@ impl Tab {
                 };
                 let line = tab.items.borrow().get(i as usize).map(|it| it.line);
                 if let Some(line) = line {
-                    tab.jump_to_heading(line as i32);
+                    tab.jump_to_heading(scintilla::pos(line));
                 }
             }
         };
@@ -1661,8 +1666,7 @@ impl Tab {
             return;
         }
         entry.pane_sizes = sizes;
-        settings::set(s.clone());
-        let _ = s.save();
+        settings::store(&s);
         (self.host.on_layout_changed)();
     }
 
@@ -1694,23 +1698,17 @@ impl Tab {
 
     /// 下の置き場の幅の設定を変えて保存し、全ウィンドウに反映してもらう
     fn set_bottom_width(&self, width: BottomWidth) {
-        let mut s = settings::get();
-        s.panes.bottom_width = width;
-        settings::set(s.clone());
-        let _ = s.save();
+        settings::update(|s| s.panes.bottom_width = width);
         (self.host.on_layout_changed)();
     }
 
     /// 置き場の設定を変えて保存し、全ウィンドウに反映してもらう
     fn set_position(&self, which: Pane, position: PanePosition) {
-        let mut s = settings::get();
-        match which {
+        settings::update(|s| match which {
             Pane::Outline => s.panes.outline = position,
             Pane::Preview => s.panes.preview = position,
             Pane::Console => s.panes.console = position,
-        }
-        settings::set(s.clone());
-        let _ = s.save();
+        });
         (self.host.on_layout_changed)();
     }
 
@@ -1902,7 +1900,7 @@ impl Tab {
     /// ヘッダの「配置」メニュー: 左 / 右 / 下 (下ならウィンドウ幅に広げるか)、切り離す or 戻す、
     /// 折りたたむ、非表示
     fn show_pane_menu(&self, which: Pane, header: &pane::PaneHeader) {
-        let base = PANE_MENU_BASE + which.index() as i32 * 8;
+        let base = PANE_MENU_BASE + which.index() as i32 * PANE_MENU_SLOTS;
         let settings = settings::get();
         let current = which.position(&settings);
         let state = self.pane_state(which);
@@ -1921,8 +1919,9 @@ impl Tab {
             }
         }
         if current == PanePosition::Bottom {
-            menu.append(base + 6, &tr("pane.bottom_wide"), "", ItemKind::Check);
-            menu.check_item(base + 6, settings.panes.bottom_width == BottomWidth::Window);
+            let wide = base + PANE_MENU_LAST_ITEM;
+            menu.append(wide, &tr("pane.bottom_wide"), "", ItemKind::Check);
+            menu.check_item(wide, settings.panes.bottom_width == BottomWidth::Window);
         }
         menu.append_separator();
         let float_key = if state == PaneState::Floating {
@@ -1938,12 +1937,12 @@ impl Tab {
     }
 
     fn pane_menu_command(&self, id: i32) {
-        let offset = id - PANE_MENU_BASE;
-        if !(0..(Pane::ALL.len() as i32 * 8)).contains(&offset) {
+        if !(PANE_MENU_BASE..PANE_MENU_END).contains(&id) {
             return;
         }
-        let which = Pane::ALL[(offset / 8) as usize];
-        match offset % 8 {
+        let offset = id - PANE_MENU_BASE;
+        let which = Pane::ALL[(offset / PANE_MENU_SLOTS) as usize];
+        match offset % PANE_MENU_SLOTS {
             0 => self.set_position(which, PanePosition::Left),
             1 => self.set_position(which, PanePosition::Right),
             2 => self.set_position(which, PanePosition::Bottom),
@@ -2447,7 +2446,7 @@ impl Tab {
         let stc = self.stc;
         let (tab, use_tabs) = {
             let s = editor::settings_for(&stc);
-            (s.editor.tab_width.clamp(1, 16) as usize, s.editor.use_tabs)
+            (s.editor.tab_stop(), s.editor.use_tabs)
         };
         if use_tabs || scintilla::selections(&stc) > 1 {
             return false;
@@ -2482,12 +2481,9 @@ impl Tab {
         if before.bytes().all(|b| b == b' ' || b == b'\t') {
             return false;
         }
-        let tab = editor::settings_for(&self.stc)
-            .editor
-            .tab_width
-            .clamp(1, 16) as usize;
+        let tab = editor::settings_for(&self.stc).editor.tab_stop();
         let index = crate::tabs::previous_stop_index(&before, tab, self.char_width());
-        let target = pos - (before.len() - index) as i32;
+        let target = pos - scintilla::pos(before.len() - index);
         stc.set_selection(target, target);
         stc.ensure_caret_visible();
         true
@@ -2521,11 +2517,11 @@ impl Tab {
         };
         let (mode, tab) = {
             let s = editor::settings_for(&self.stc);
-            (s.editor.backspace, s.editor.tab_width.clamp(1, 16) as usize)
+            (s.editor.backspace, s.editor.tab_stop())
         };
         let col = crate::tabs::column(prefix, tab, self.char_width());
         let in_indent = before.iter().all(|b| *b == b' ' || *b == b'\t');
-        let count = mode.count(col, spaces, in_indent, tab) as i32;
+        let count = scintilla::pos(mode.count(col, spaces, in_indent, tab));
         if count == 0 {
             return false;
         }
@@ -2543,7 +2539,7 @@ impl Tab {
             return false;
         }
         let stc = self.stc;
-        let tab = editor::settings_for(&stc).editor.tab_width.clamp(1, 16) as usize;
+        let tab = editor::settings_for(&stc).editor.tab_stop();
         let text = self.text();
         let width = self.char_width();
         let converted = if to_spaces {
@@ -2729,6 +2725,14 @@ fn markdown_log(text: &str, elapsed_ms: u128, web: Option<&WebPreview>) -> Vec<S
     lines
 }
 
+/// 設定 `files.large_file_mb` を超える大きさか (0 なら無制限)
+pub fn is_large(len: usize, settings: &Settings) -> bool {
+    settings
+        .files
+        .large_file_bytes()
+        .is_some_and(|large| len as u64 > large)
+}
+
 /// 診断行の `行:桁:` (先頭の "error: " などの後) を読む
 fn parse_location(line: &str) -> Option<(i32, i32)> {
     line.split_whitespace().find_map(|token| {
@@ -2751,10 +2755,10 @@ mod tests {
         assert_eq!(parse_location("warning: 3:1: unused"), Some((3, 1)));
         assert_eq!(parse_location("Typst: OK (2 pages, 15 ms)"), None);
     }
-}
 
-/// 設定 `files.large_file_mb` を超える大きさか (0 なら無制限)
-pub fn is_large(len: usize, settings: &Settings) -> bool {
-    let mb = settings.files.large_file_mb as usize;
-    mb > 0 && len > mb * 1024 * 1024
+    /// ペインのメニューの項目は、ペイン 1 つぶんの ID の数に収まる (あふれると次のペインの項目として動く)
+    #[test]
+    fn pane_menu_items_fit_in_their_slots() {
+        assert!(PANE_MENU_LAST_ITEM < PANE_MENU_SLOTS);
+    }
 }

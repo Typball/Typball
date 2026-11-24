@@ -69,25 +69,11 @@ pub fn open_one(path: &Path) -> Option<Rc<Viewer>> {
         viewer.frame.raise();
         return Some(viewer);
     }
-    // プレビューだけなので読み込みは同期。大きすぎるファイルだけ断る
-    let settings = settings::get();
-    let max = settings.files.max_file_mb as u64 * 1024 * 1024;
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let result = if max > 0 && size > max {
-        Err(std::io::Error::other(tr_args(
-            "dialog.too_large_short",
-            &[
-                ("size", &(size / 1024 / 1024).to_string()),
-                ("max", &settings.files.max_file_mb.to_string()),
-            ],
-        )))
-    } else {
-        Document::open(path, crate::document::decode_options(&settings))
-    };
-    match result {
+    // プレビューだけなので読み込みは同期。大きすぎるファイルだけ断る (Document::open が確かめる)
+    match Document::open(path, &settings::get()) {
         Ok((doc, text)) => Some(Viewer::new(doc, text)),
         Err(e) => {
-            MessageDialog::builder(
+            crate::dialogs::error(
                 &Frame::builder().build(),
                 &tr_args(
                     "dialog.open_error",
@@ -96,11 +82,7 @@ pub fn open_one(path: &Path) -> Option<Rc<Viewer>> {
                         ("error", &e.to_string()),
                     ],
                 ),
-                "Typball",
-            )
-            .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
-            .build()
-            .show_modal();
+            );
             None
         }
     }
@@ -114,8 +96,7 @@ impl Viewer {
         crate::winplace::restore(&frame, &settings.window, None);
         crate::appicon::apply(&frame);
         crate::window::watch_system_theme(&frame);
-        let status = frame.create_status_bar(1, STATUS_BAR_STYLE, -1, "status");
-        let _ = status;
+        frame.create_status_bar(1, STATUS_BAR_STYLE, -1, "status");
 
         // 上のバー: ファイル名と「編集」
         let bar = Panel::builder(&frame).build();
@@ -302,10 +283,18 @@ impl Viewer {
                 self.frame
                     .set_status_text(&tr_args("status.reloaded", &[("name", &name)]), 0);
             }
-            Err(_) => {
+            Err(e) => {
                 self.doc.borrow_mut().acknowledge_external();
-                self.frame
-                    .set_status_text(&tr_args("status.external_deleted", &[("name", &name)]), 0);
+                // 消された (動かされた) のか、あるのに読めない (大きくなりすぎた・開けない) のか
+                let message = if e.kind() == std::io::ErrorKind::NotFound {
+                    tr_args("status.external_deleted", &[("name", &name)])
+                } else {
+                    tr_args(
+                        "status.reload_failed",
+                        &[("name", &name), ("error", &e.to_string())],
+                    )
+                };
+                self.frame.set_status_text(&message, 0);
             }
         }
     }
@@ -332,7 +321,7 @@ impl Viewer {
 fn preview_font(settings: &settings::Settings) -> Option<Font> {
     Font::builder()
         .with_face_name(&settings.preview.font_face)
-        .with_point_size(settings.preview.font_size.clamp(6, 72))
+        .with_point_size(settings.preview.font_pt())
         .build()
 }
 

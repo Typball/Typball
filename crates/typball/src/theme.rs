@@ -118,8 +118,8 @@ pub fn preview_dark() -> bool {
 /// ウィンドウの配色 (wx) とは別に見る: ウィンドウをライトにしていてもエディタは OS に従える
 #[cfg(windows)]
 pub fn system_dark() -> bool {
+    use crate::win32::wide;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     let value = wide("AppsUseLightTheme");
     let mut data: u32 = 1;

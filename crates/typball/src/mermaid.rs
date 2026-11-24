@@ -29,7 +29,7 @@ use wxdragon::prelude::*;
 use wxdragon::widgets::webview::{WebView, WebViewHandlerResponse};
 
 use crate::i18n::tr;
-use crate::webpreview::{self, run_script_async};
+use crate::webpreview::{self, js_string, run_script_async};
 
 const HTML: &str = include_str!("../assets/mermaid/render.html");
 const JS: &str = include_str!("../assets/mermaid/render.js");
@@ -296,7 +296,7 @@ impl Renderer {
             }
             let id = self.next_id.get();
             self.next_id.set(id + 1);
-            let json = serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".into());
+            let json = js_string(&code);
             self.in_flight.borrow_mut().insert(id, code);
             run_script_async(
                 &self.webview,

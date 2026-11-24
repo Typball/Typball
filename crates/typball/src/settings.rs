@@ -21,8 +21,46 @@ use serde::{Deserialize, Serialize};
 /// (ポータブル運用・設定移行用)。
 pub const FILE_NAME: &str = "Settings.toml";
 
+/// 読めなかった設定ファイルの写しの名前 (設定ファイルと同じフォルダ。[`Settings::load`])
+pub const BROKEN_FILE_NAME: &str = "Settings.broken.toml";
+
 /// 設定ディレクトリ名 (OS の設定フォルダ配下)
 const APP_DIR: &str = "Typball";
+
+/// 数値の設定の範囲 (下限, 上限)。設定画面の入力欄と、値を使う側の丸めで同じ範囲を使う。
+/// Settings.toml は手で書けるので、構造体の値はこの範囲に入っているとは限らない: 使う側は
+/// `Editor::font_pt` などの読み取り用のメソッドを通すこと (保存してある値は書き換えない)
+pub mod range {
+    pub type Range = (i32, i32);
+
+    /// フォントのサイズ (pt)
+    pub const FONT_SIZE: Range = (6, 72);
+    /// タブ幅 (半角の文字数)
+    pub const TAB_WIDTH: Range = (1, 16);
+    /// 行間 (px)
+    pub const LINE_SPACING: Range = (0, 40);
+    /// 折り返しの文字数
+    pub const WRAP_COLUMN: Range = (10, 1000);
+    /// 自動で記録したセッションを残す数
+    pub const SESSION_KEEP: Range = (0, 1000);
+    /// 更新の確認の間隔 (時間)
+    pub const UPDATE_INTERVAL_HOURS: Range = (1, 24 * 30);
+    /// ファイルの大きさの上限 (MB)
+    pub const FILE_MB: Range = (0, 100_000);
+
+    /// `value` を範囲に丸める
+    pub fn clamp(value: i32, range: Range) -> i32 {
+        value.clamp(range.0, range.1)
+    }
+
+    /// 符号なしの設定値を、入力欄 (SpinCtrl は i32) に入れる値にする。範囲を超える値は上限に丸める
+    /// (`as i32` だと 2^31 以上が負になり、入力欄が 0 = 無制限に直してしまう)
+    pub fn clamp_u32(value: u32, range: Range) -> i32 {
+        clamp(i32::try_from(value).unwrap_or(i32::MAX), range)
+    }
+}
+
+const BYTES_PER_MB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,6 +267,16 @@ pub struct GeneratorOverride {
 }
 
 impl Preview {
+    /// フォントのサイズ (pt、範囲に丸めた値)
+    pub fn font_pt(&self) -> i32 {
+        range::clamp(self.font_size, range::FONT_SIZE)
+    }
+
+    /// タブ幅 (半角の文字数、範囲に丸めた値)
+    pub fn tab_cols(&self) -> i32 {
+        range::clamp(self.tab_width, range::TAB_WIDTH)
+    }
+
     /// 前の版の `site_command` / `site_url` を、Hugo の定義の上書きへ移す (前の版が見つけるのは Hugo だけだった)
     fn migrate(&mut self) {
         const OLD_COMMAND: &str = "hugo server -D -N -M --port {port} -s {root}";
@@ -611,6 +659,33 @@ pub struct Editor {
 /// 同梱の Noto Sans JP はプレビュー側の既定 (`Preview::font_face`)
 pub const DEFAULT_FONT_FACE: &str = crate::fonts::EDITOR_FONT_FAMILY;
 
+impl Editor {
+    /// フォントのサイズ (pt、範囲に丸めた値)
+    pub fn font_pt(&self) -> i32 {
+        range::clamp(self.font_size, range::FONT_SIZE)
+    }
+
+    /// タブ幅 (半角の文字数、範囲に丸めた値)
+    pub fn tab_cols(&self) -> i32 {
+        range::clamp(self.tab_width, range::TAB_WIDTH)
+    }
+
+    /// タブ幅 (桁の計算用。[`Editor::tab_cols`] と同じ値)
+    pub fn tab_stop(&self) -> usize {
+        usize::try_from(self.tab_cols()).unwrap_or(1)
+    }
+
+    /// 行間 (px、範囲に丸めた値)
+    pub fn spacing_px(&self) -> i32 {
+        range::clamp(self.line_spacing, range::LINE_SPACING)
+    }
+
+    /// 折り返しの文字数 (範囲に丸めた値)
+    pub fn wrap_cols(&self) -> i32 {
+        range::clamp(self.wrap_column, range::WRAP_COLUMN)
+    }
+}
+
 impl Default for Editor {
     fn default() -> Self {
         Self {
@@ -731,6 +806,21 @@ impl Files {
         crate::fileio::LineEnding::parse(&self.default_line_ending)
             .unwrap_or_else(crate::fileio::LineEnding::platform)
     }
+
+    /// 開くのを断る大きさ (バイト。`max_file_mb`)。0 = 無制限なら None
+    pub fn max_file_bytes(&self) -> Option<u64> {
+        mb_to_bytes(self.max_file_mb)
+    }
+
+    /// 軽量モードで開く大きさ (バイト。`large_file_mb`)。0 = 無効なら None
+    pub fn large_file_bytes(&self) -> Option<u64> {
+        mb_to_bytes(self.large_file_mb)
+    }
+}
+
+/// MB の設定値 → バイト数 (0 は「無し」)。u64 に広げてから掛けるので、どの値でもあふれない
+fn mb_to_bytes(mb: u32) -> Option<u64> {
+    (mb > 0).then(|| u64::from(mb) * BYTES_PER_MB)
 }
 
 impl Default for Files {
@@ -990,12 +1080,18 @@ impl Settings {
 
     /// ファイルから読み込む。ファイルが無ければ既定値。
     /// 壊れていて読めない場合は既定値と一緒にエラーメッセージを返す (上書き保存で復旧できる)。
+    /// 読めなかったファイルは [`BROKEN_FILE_NAME`] に写しておく: 型の範囲を超える数が 1 つあるだけでも
+    /// 全体が既定値になり、その既定値は操作のついで (更新の確認の時刻・ウィンドウの位置) にすぐ保存されるので、
+    /// 写しが無いと利用者の設定がすべて消える
     pub fn load() -> (Settings, Option<String>) {
         let path = path();
         match std::fs::read_to_string(&path) {
             Ok(text) => match Settings::parse(&text) {
                 Ok(s) => (s, None),
-                Err(e) => (Settings::default(), Some(e.to_string())),
+                Err(e) => {
+                    let _ = std::fs::copy(&path, path.with_file_name(BROKEN_FILE_NAME));
+                    (Settings::default(), Some(e.to_string()))
+                }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
             Err(e) => (Settings::default(), Some(e.to_string())),
@@ -1031,9 +1127,76 @@ pub fn set(s: Settings) {
     CURRENT.with(|c| *c.borrow_mut() = s);
 }
 
+/// 現在有効な設定を置き換えて、ファイルにも保存する。保存の失敗は知らせない (操作のついでに覚える
+/// 項目用: ペインの配置・倍率・確認した時刻など。次に設定画面で保存すれば書かれる)
+pub fn store(s: &Settings) {
+    set(s.clone());
+    let _ = s.save();
+}
+
+/// 現在有効な設定を `change` で書き換え、変わっていれば [`store`] する。書き換えた後の設定を返す。
+/// `change` には設定のコピーを渡すので、中で [`get`] を呼んでもよい
+pub fn update(change: impl FnOnce(&mut Settings)) -> Settings {
+    let before = get();
+    let mut after = before.clone();
+    change(&mut after);
+    if after != before {
+        store(&after);
+    }
+    after
+}
+
+/// 設定ファイルのあるフォルダ (セッションやスナップショットもこの下に置く)
+pub fn dir() -> PathBuf {
+    path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手で書いた範囲外の値は、使うときに丸める (保存してある値は変えない)
+    #[test]
+    fn out_of_range_numbers_are_clamped_when_read() {
+        let s = Settings::parse(
+            "[editor]\nfont_size = -3\ntab_width = 0\nline_spacing = 9999\nwrap_column = 1\n\
+             [preview]\nfont_size = 100000\ntab_width = -1\n",
+        )
+        .unwrap();
+        assert_eq!(s.editor.font_size, -3);
+        assert_eq!(s.editor.font_pt(), 6);
+        assert_eq!((s.editor.tab_cols(), s.editor.tab_stop()), (1, 1));
+        assert_eq!(s.editor.spacing_px(), 40);
+        assert_eq!(s.editor.wrap_cols(), 10);
+        assert_eq!((s.preview.font_pt(), s.preview.tab_cols()), (72, 1));
+        let d = Settings::default();
+        assert_eq!(d.editor.font_pt(), d.editor.font_size);
+        assert_eq!(d.editor.tab_cols(), d.editor.tab_width);
+        assert_eq!(d.preview.font_pt(), d.preview.font_size);
+    }
+
+    /// MB の上限はどの値でもあふれず、0 は「無し」
+    #[test]
+    fn file_size_limits_in_bytes() {
+        let mut files = Files::default();
+        assert_eq!(files.max_file_bytes(), Some(256 * 1024 * 1024));
+        assert_eq!(files.large_file_bytes(), Some(16 * 1024 * 1024));
+        files.max_file_mb = 0;
+        files.large_file_mb = u32::MAX;
+        assert_eq!(files.max_file_bytes(), None);
+        assert_eq!(
+            files.large_file_bytes(),
+            Some(u64::from(u32::MAX) * 1024 * 1024)
+        );
+        // 入力欄 (i32) に入れる値: 範囲を超える値は上限に丸める (負に回り込ませない)
+        assert_eq!(range::clamp_u32(u32::MAX, range::FILE_MB), 100_000);
+        assert_eq!(range::clamp_u32(1 << 31, range::FILE_MB), 100_000);
+        assert_eq!(range::clamp_u32(256, range::FILE_MB), 256);
+        assert_eq!(range::clamp_u32(0, range::UPDATE_INTERVAL_HOURS), 1);
+    }
 
     #[test]
     fn editor_override_wins_only_where_written() {

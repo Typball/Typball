@@ -303,8 +303,8 @@ fn wrap(stc: &StyledTextCtrl, before: &str, after: &str) {
     scintilla::begin_undo_action(stc);
     stc.replace_selection(&format!("{before}{selected}{after}"));
     scintilla::end_undo_action(stc);
-    let inner = start + before.len() as i32;
-    stc.set_selection(inner, inner + selected.len() as i32);
+    let inner = start + scintilla::pos(before.len());
+    stc.set_selection(inner, inner + scintilla::pos(selected.len()));
 }
 
 /// 選択範囲にかかる行の番号 (選択の終わりが行頭にあればその行は含めない)
@@ -344,10 +344,10 @@ fn heading(stc: &StyledTextCtrl, marker: char) {
         } else {
             format!("{}{} ", marker.to_string().repeat(count), marker)
         };
-        stc.set_selection(start as i32, (start + old_len) as i32);
+        stc.set_selection(scintilla::pos(start), scintilla::pos(start + old_len));
         stc.replace_selection(&new_prefix);
-        if (start as i32) <= caret {
-            delta_at_caret += new_prefix.len() as i32 - old_len as i32;
+        if scintilla::pos(start) <= caret {
+            delta_at_caret += scintilla::pos(new_prefix.len()) - scintilla::pos(old_len);
         }
     }
     scintilla::end_undo_action(stc);
@@ -370,15 +370,15 @@ fn toggle_prefix(stc: &StyledTextCtrl, prefix: &str) {
     for line in (first..=last).rev() {
         let start = stc.position_from_line(line);
         if all_have {
-            stc.set_selection(start, start + prefix.len() as i32);
+            stc.set_selection(start, start + scintilla::pos(prefix.len()));
             stc.replace_selection("");
             if start < caret {
-                delta_at_caret -= prefix.len() as i32;
+                delta_at_caret -= scintilla::pos(prefix.len());
             }
         } else if !line_text(line).starts_with(prefix) {
             stc.insert_text(start, prefix);
             if start <= caret {
-                delta_at_caret += prefix.len() as i32;
+                delta_at_caret += scintilla::pos(prefix.len());
             }
         }
     }

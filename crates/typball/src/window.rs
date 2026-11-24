@@ -23,6 +23,7 @@ use wxdragon::prelude::*;
 use crate::actions::Action;
 use crate::background::{self, Outcome};
 use crate::backup;
+use crate::dialogs;
 #[cfg(windows)]
 use crate::dnd_win;
 use crate::document::{self, Document, SaveTarget};
@@ -31,6 +32,7 @@ use crate::editor;
 use crate::fileio::{self, DecodeOptions, Encoding, LineEnding};
 use crate::filetype::FileType;
 use crate::i18n::{self, tr, tr_args};
+use crate::scintilla;
 use crate::session::{self, Session, TabState, WindowState};
 use crate::session_dialog;
 use crate::settings::{self, ExternalChange, LastTab, LineNumbers, SessionRestore, Settings, Wrap};
@@ -90,7 +92,8 @@ const ID_SESSION_RESTORE: i32 = ID_HIGHEST + 51;
 const ID_SESSION_LIST: i32 = ID_HIGHEST + 52;
 const ID_SESSION_SAVE: i32 = ID_HIGHEST + 53;
 /// 文字コードを指定して開き直す (`Encoding::all` の添字)。
-/// +400 .. は他のモジュール (+60 編集 / +100 アクション / +200 ペイン / +300 更新) と重ならない
+/// +400 .. はメニューの他の ID (+60 編集 / +100 アクション / +200 ペイン) と重ならない (末尾のテストで確かめる)。
+/// 更新ダイアログの +300 と設定ダイアログの +400 はダイアログの戻り値で、メニューの ID ではない
 const ID_ENC_REOPEN_BASE: i32 = ID_HIGHEST + 400;
 /// 文字コードの一覧の上限 (ID の範囲)
 const ENC_MAX: i32 = 40;
@@ -1461,17 +1464,13 @@ fn reload_tab(win: &WindowRef, tab: &Tab) {
     if tab.doc.borrow().path.is_none() {
         return;
     }
-    if tab.is_modified() {
-        let dialog = MessageDialog::builder(
+    if tab.is_modified()
+        && !dialogs::confirm(
             &frame,
             &tr_args("dialog.reload_confirm", &[("name", &name)]),
-            "Typball",
         )
-        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
-        .build();
-        if dialog.show_modal() != ID_YES {
-            return;
-        }
+    {
+        return;
     }
     reload_from_disk(&frame, tab);
 }
@@ -1485,7 +1484,7 @@ fn reopen_with_encoding(win: &WindowRef, tab: &Tab, encoding: Encoding) {
     }
     if tab.is_modified() {
         let name = tab.doc.borrow().title();
-        if !ask_yes_no(
+        if !dialogs::confirm(
             &frame,
             &tr_args("dialog.reload_confirm", &[("name", &name)]),
         ) {
@@ -1529,7 +1528,7 @@ fn load_with_checks(
 ) -> Option<document::Loaded> {
     let display = path.display().to_string();
     let open_error = |e: &dyn std::fmt::Display| {
-        error_dialog(
+        dialogs::error(
             frame,
             &tr_args(
                 "dialog.open_error",
@@ -1544,9 +1543,12 @@ fn load_with_checks(
             return None;
         }
     };
-    let max = settings.files.max_file_mb as u64 * MB;
-    if max > 0 && size > max {
-        error_dialog(
+    if settings
+        .files
+        .max_file_bytes()
+        .is_some_and(|max| size > max)
+    {
+        dialogs::error(
             frame,
             &tr_args(
                 "dialog.too_large",
@@ -1559,10 +1561,11 @@ fn load_with_checks(
         );
         return None;
     }
-    let large = settings.files.large_file_mb as u64 * MB;
-    if large > 0
-        && size > large
-        && !ask_yes_no(
+    if settings
+        .files
+        .large_file_bytes()
+        .is_some_and(|large| size > large)
+        && !dialogs::confirm(
             frame,
             &tr_args(
                 "dialog.large_file",
@@ -1593,7 +1596,9 @@ fn load_with_checks(
             return None;
         }
     };
-    if loaded.binary && !ask_yes_no(frame, &tr_args("dialog.binary_file", &[("path", &display)])) {
+    if loaded.binary
+        && !dialogs::confirm(frame, &tr_args("dialog.binary_file", &[("path", &display)]))
+    {
         return None;
     }
     Some(loaded)
@@ -1613,15 +1618,6 @@ fn after_load_notices(frame: &Frame, tab: &Tab, loaded: &document::Loaded) {
             ),
         );
     }
-}
-
-/// はい / いいえ の確認
-fn ask_yes_no(frame: &Frame, message: &str) -> bool {
-    MessageDialog::builder(frame, message, "Typball")
-        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
-        .build()
-        .show_modal()
-        == ID_YES
 }
 
 /// OS のファイルマネージャでフォルダを開く
@@ -1900,7 +1896,7 @@ fn save_tab(win: &WindowRef, tab: &Tab, mode: SaveMode) -> bool {
     };
     // 読み込みで置き換え文字が入った文書: 保存すると元のバイト列が失われることを一度は断る
     let lossy = tab.doc.borrow().lossy;
-    if lossy && !ask_yes_no(&frame, &tr_args("dialog.save_lossy", &[("name", &name)])) {
+    if lossy && !dialogs::confirm(&frame, &tr_args("dialog.save_lossy", &[("name", &name)])) {
         return false;
     }
     // 開いた後に別のプログラムが書き換えたファイル: タイマーの確認 (2 秒おき) より先に保存が来ると
@@ -1908,7 +1904,7 @@ fn save_tab(win: &WindowRef, tab: &Tab, mode: SaveMode) -> bool {
     let same_file = current.as_deref() == Some(path.as_path());
     let overwritten = same_file && tab.doc.borrow().overwritten_externally();
     if overwritten
-        && !ask_yes_no(
+        && !dialogs::confirm(
             &frame,
             &tr_args("dialog.overwrite_external", &[("name", &name)]),
         )
@@ -2099,8 +2095,8 @@ fn encode_for_save(
         Ok(bytes) => return Some((bytes, encoding)),
         Err(bad) => bad,
     };
-    let line = tab.stc.line_from_position(bad.offset as i32) + 1;
-    let switch = ask_yes_no(
+    let line = tab.stc.line_from_position(scintilla::pos(bad.offset)) + 1;
+    let switch = dialogs::confirm(
         frame,
         &tr_args(
             "dialog.unencodable",
@@ -2114,9 +2110,9 @@ fn encode_for_save(
         ),
     );
     if !switch {
-        let start = bad.offset as i32;
+        let start = scintilla::pos(bad.offset);
         tab.stc
-            .set_selection(start, start + bad.ch.len_utf8() as i32);
+            .set_selection(start, start + scintilla::pos(bad.ch.len_utf8()));
         tab.stc.set_focus();
         return None;
     }
@@ -2126,7 +2122,7 @@ fn encode_for_save(
 }
 
 fn save_error(frame: &Frame, path: &str, e: &std::io::Error) {
-    error_dialog(
+    dialogs::error(
         frame,
         &tr_args(
             "dialog.save_error",
@@ -2302,7 +2298,7 @@ fn confirm_discard(win: &WindowRef, tab: &Tab) -> bool {
         // 待つのをやめた保存が裏で続いている。タブを閉じても書き込みは続くが、Typball が終了すると
         // 途中で止まる (直接書き込みならファイルが壊れる) ので、閉じてよいかを聞く
         let name = tab.doc.borrow().title();
-        return ask_yes_no(
+        return dialogs::confirm(
             &frame,
             &tr_args("dialog.close_pending_save", &[("name", &name)]),
         );
@@ -2582,12 +2578,7 @@ fn handle_external_change(frame: &Frame, tab: &Tab, mode: ExternalChange) {
         );
         return;
     }
-    let ask = |key: &str| {
-        let dialog = MessageDialog::builder(frame, &tr_args(key, &[("name", &name)]), "Typball")
-            .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
-            .build();
-        dialog.show_modal() == ID_YES
-    };
+    let ask = |key: &str| dialogs::confirm(frame, &tr_args(key, &[("name", &name)]));
     let reload = match mode {
         ExternalChange::Ignore => false,
         ExternalChange::Reload if !tab.is_modified() => true,
@@ -2609,13 +2600,6 @@ fn handle_external_change(frame: &Frame, tab: &Tab, mode: ExternalChange) {
 // 設定・バージョン情報・ウィンドウ位置
 // ---------------------------------------------------------------------------
 
-fn error_dialog(frame: &Frame, message: &str) {
-    MessageDialog::builder(frame, message, "Typball")
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
-        .build()
-        .show_modal();
-}
-
 /// 設定ダイアログを開き、OK なら保存して全ウィンドウに反映する
 fn open_settings(win: &WindowRef) {
     let frame = win.borrow().frame;
@@ -2623,24 +2607,13 @@ fn open_settings(win: &WindowRef) {
     let Some(outcome) = settings_dialog::show(&frame, &before) else {
         return;
     };
-    let after = outcome.settings;
-    if after != before {
-        settings::set(after.clone());
-        if let Err(e) = after.save() {
-            status(
-                &frame,
-                &tr_args("status.settings_save_error", &[("error", &e)]),
-            );
-        }
-        apply_settings(&before, &after);
-    }
+    commit_settings(&frame, &before, &outcome.settings);
     // 設定の「更新を今すぐ確認」(反映した後のチャネルで確認する)
     if outcome.check_update {
         update_dialog::check_now(win);
     }
 }
 
-/// 設定を 1 か所変えて保存し、全ウィンドウに反映する (表示メニューからの変更用)
 /// 表示メニューからエディタ設定を変える。今のタブの種別で上書きされている項目 ([filetypes.*.editor]) は
 /// その上書きを、そうでない項目は全体の設定を変える (どちらでも、今のタブの表示が変わる)
 fn change_editor(win: &WindowRef, change: impl FnOnce(&mut settings::Editor)) {
@@ -2648,21 +2621,29 @@ fn change_editor(win: &WindowRef, change: impl FnOnce(&mut settings::Editor)) {
     change_settings(win, |s| s.change_editor_for(filetype, change));
 }
 
+/// 設定を 1 か所変えて保存し、全ウィンドウに反映する (表示メニューからの変更用)
 fn change_settings(win: &WindowRef, change: impl FnOnce(&mut Settings)) {
     let before = settings::get();
     let mut after = before.clone();
     change(&mut after);
+    let frame = win.borrow().frame;
+    commit_settings(&frame, &before, &after);
+}
+
+/// `before` から `after` に変わっていれば、有効な設定を入れ替えて保存し、全ウィンドウに反映する。
+/// 保存できなければステータスバーで知らせる (設定はこのプロセスの中では変わる)
+fn commit_settings(frame: &Frame, before: &Settings, after: &Settings) {
     if after == before {
         return;
     }
     settings::set(after.clone());
     if let Err(e) = after.save() {
         status(
-            &win.borrow().frame,
+            frame,
             &tr_args("status.settings_save_error", &[("error", &e)]),
         );
     }
-    apply_settings(&before, &after);
+    apply_settings(before, after);
 }
 
 /// 変更された設定を開いているすべてのウィンドウに反映する
@@ -2672,7 +2653,7 @@ fn apply_settings(before: &Settings, after: &Settings) {
         i18n::set_language(&after.general.language);
     }
     // Typst の既定フォント (文書が #set text で指定しないとき)。タブの組み直しより先に
-    typball_core::set_default_text(&after.preview.font_face, after.preview.font_size as f64);
+    typball_core::set_default_text(&after.preview.font_face, after.preview.font_pt().into());
     crate::viewer::apply_settings(before, after);
     // 配色。ウィンドウ (wx の部品) は wx に指示し、開いている全ウィンドウを塗り直させる
     if after.general.theme != before.general.theme {
@@ -2761,10 +2742,7 @@ fn show_about(frame: &Frame) {
 
 /// ウィンドウを閉じるときに位置とサイズを保存する (最後に閉じたウィンドウのものが残る)
 fn save_window_geometry(frame: &Frame) {
-    let mut s = settings::get();
-    crate::winplace::save(frame, &mut s.window);
-    settings::set(s.clone());
-    let _ = s.save();
+    settings::update(|s| crate::winplace::save(frame, &mut s.window));
 }
 
 // ---------------------------------------------------------------------------
@@ -2863,25 +2841,17 @@ fn end_session_decided(ending: bool) {
 /// 問い合わせの時点で「終了の途中」にしておき、シャットダウンが決まったら残りのウィンドウも書く
 #[cfg(windows)]
 mod end_session {
-    use std::ffi::c_void;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use wxdragon::prelude::*;
 
-    type Hwnd = *mut c_void;
-    type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+    use crate::win32::{
+        DefSubclassProc, Hwnd, RemoveWindowSubclass, SetWindowSubclass, WM_NCDESTROY,
+    };
 
     const WM_QUERYENDSESSION: u32 = 0x0011;
     const WM_ENDSESSION: u32 = 0x0016;
-    const WM_NCDESTROY: u32 = 0x0082;
     const SUBCLASS_ID: usize = 0x7479_7073; // "typs"
-
-    #[link(name = "comctl32")]
-    extern "system" {
-        fn SetWindowSubclass(hwnd: Hwnd, pfn: SubclassProc, id: usize, ref_data: usize) -> i32;
-        fn RemoveWindowSubclass(hwnd: Hwnd, pfn: SubclassProc, id: usize) -> i32;
-        fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-    }
 
     pub fn watch(frame: &Frame) {
         let hwnd = frame.get_handle();
@@ -3133,17 +3103,13 @@ pub fn restore_at_startup(settings: &Settings, opening_files: bool) -> Option<Wi
         status(&frame, &restored.summary());
     }
     if restored.recovered > 0 {
-        MessageDialog::builder(
+        dialogs::info(
             &frame,
             &tr_args(
                 "dialog.recovered",
                 &[("n", &restored.recovered.to_string())],
             ),
-            "Typball",
-        )
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconInformation)
-        .build()
-        .show_modal();
+        );
     }
     Some(win)
 }
@@ -3222,5 +3188,33 @@ fn save_session_as(win: &WindowRef) {
     let _paused = pause_checks(win);
     if let Some(name) = session_dialog::save_as(&frame, &current, "") {
         status(&frame, &tr_args("status.session_saved", &[("name", &name)]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// メニューの ID は「起点 + 一覧の添字」で振っている。一覧に項目を足して次の ID に食い込むと、
+    /// 先に書いてある方の項目として黙って動く (行番号の 5 つ目がルーラーの切り替えになる、など)。
+    /// 一覧を増やしたらここで気付けるようにする
+    #[test]
+    fn menu_id_ranges_do_not_run_into_the_next_id() {
+        let end = |base: i32, items: usize| base + i32::try_from(items).unwrap();
+        assert!(end(ID_NEW_TYPE_BASE, FileType::ALL.len()) <= ID_OPEN);
+        assert!(end(ID_WRAP_BASE, Wrap::ALL.len()) <= ID_LINE_NUMBERS_BASE);
+        assert!(end(ID_LINE_NUMBERS_BASE, LineNumbers::ALL.len()) <= ID_VIEW_RULER);
+        assert!(end(ID_EOL_BASE, LineEnding::ALL.len()) <= ID_VIEW_EOL);
+        // 文字コードは ENC_MAX を超えたぶんがメニューに出なくなる
+        assert!(end(0, Encoding::all().len()) <= ENC_MAX);
+
+        // モジュールごとの範囲: このファイル → 編集 (editmenu.rs) → アクション (actions.rs) →
+        // ペイン (tab.rs) → 文字コード
+        assert!(ID_SESSION_SAVE < editmenu::ID_EDIT_BASE);
+        assert!(end(editmenu::ID_EDIT_BASE, EditItem::ALL.len()) <= crate::actions::ID_ACTION_BASE);
+        assert!(
+            end(crate::actions::ID_ACTION_BASE, Action::ALL.len()) <= crate::tab::PANE_MENU_BASE
+        );
+        assert!(crate::tab::PANE_MENU_END <= ID_ENC_REOPEN_BASE);
     }
 }

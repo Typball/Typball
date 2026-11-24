@@ -275,7 +275,7 @@ pub fn font(settings: &Settings, extra_pt: i32, bold: bool) -> Option<Font> {
     };
     Font::builder()
         .with_face_name(face)
-        .with_point_size((settings.editor.font_size.clamp(6, 72) + extra_pt).clamp(4, 96))
+        .with_point_size((settings.editor.font_pt() + extra_pt).clamp(4, 96))
         .with_weight(if bold {
             FontWeight::Bold
         } else {
@@ -390,7 +390,7 @@ fn apply_colors(stc: &StyledTextCtrl, settings: &Settings) {
 /// 行間 (設定 `editor.line_spacing`) で行の上と下に足す高さ (px)。上を多めに分ける
 pub fn line_extra(stc: &StyledTextCtrl, settings: &Settings) -> (i32, i32) {
     let settings = &resolved(stc, settings);
-    let extra = stc.from_dip_int(settings.editor.line_spacing.clamp(0, 40));
+    let extra = stc.from_dip_int(settings.editor.spacing_px());
     (extra - extra / 2, extra / 2)
 }
 
@@ -402,7 +402,7 @@ pub fn apply_settings(stc: &StyledTextCtrl, settings: &Settings) {
         Wrap::None => WrapMode::None,
         Wrap::Window | Wrap::Column => WrapMode::Word,
     });
-    let tab = settings.editor.tab_width.clamp(1, 16);
+    let tab = settings.editor.tab_cols();
     stc.set_tab_width(tab);
     stc.set_use_tabs(settings.editor.use_tabs);
     stc.set_indent(tab);
@@ -472,7 +472,7 @@ pub fn update_margins(stc: &StyledTextCtrl, settings: &Settings) {
 /// 折り返すので、エディタの幅から文字数ぶんを引いた残りを右余白にする (幅が足りなければ
 /// そのままエディタの右端で折り返す)。文字幅は数字 "0" の幅 (プロポーショナルフォントでは目安)。
 /// エディタの幅・マージン幅・ズームが変わるたびに呼ぶ
-pub fn update_wrap_margin(stc: &StyledTextCtrl, settings: &Settings) {
+fn update_wrap_margin(stc: &StyledTextCtrl, settings: &Settings) {
     let settings = &resolved(stc, settings);
     let right = if settings.editor.wrap == Wrap::Column {
         let unit = scintilla::text_width(stc, STYLE_DEFAULT, "0").max(1);
@@ -481,7 +481,7 @@ pub fn update_wrap_margin(stc: &StyledTextCtrl, settings: &Settings) {
             .sum::<i32>()
             + scintilla::margin_left(stc);
         // 半文字ぶんの余裕: Scintilla は文字の右端が幅に達すると手前で折り返す
-        let want = unit * settings.editor.wrap_column.clamp(10, 1000) + unit / 2;
+        let want = unit * settings.editor.wrap_cols() + unit / 2;
         (stc.get_client_size().width - text_start - want).max(1)
     } else {
         1
@@ -624,16 +624,18 @@ impl ChangeTracker {
             // 中身の変わらない通知 (念のため)。何も付けない
             return;
         }
-        let caret_pos = stc.get_current_pos().max(0) as usize;
-        let (first, last) = if text.len() > self.len && caret_pos <= self.len {
-            inserted_range(text, caret_pos, text.len() - self.len)
+        let caret_pos = scintilla::offset(stc.get_current_pos());
+        let grown = text.len().saturating_sub(self.len);
+        let (first, last) = if grown > 0 && inserted_at(&self.lines, &new, text, caret_pos, grown) {
+            inserted_range(text, caret_pos, grown)
         } else {
-            let caret_line = stc.get_current_line().max(0) as usize;
+            let caret_line = scintilla::offset(stc.get_current_line());
             changed_range(&self.lines, &new, caret_line)
         };
         for line in first..last {
-            if !is_modified(stc, line as i32) {
-                stc.marker_add(line as i32, MARKER_MODIFIED);
+            let line = scintilla::pos(line);
+            if !is_modified(stc, line) {
+                stc.marker_add(line, MARKER_MODIFIED);
             }
         }
         self.lines = new;
@@ -641,8 +643,39 @@ impl ChangeTracker {
     }
 }
 
+/// 「`old` の行の並びだった文書の位置 `start` に `len` バイト挿入したら `text` (行の並びは `new`) になった」
+/// という見立てが成り立つか。
+///
+/// 挿入位置はキャレットから推定しているだけなので、キャレットと別の場所に挿入する操作 (リスト / 引用の
+/// ボタンは行頭に入れる、すべて置換、キャレットを動かした後の元に戻す、ドラッグでの移動など) では外れる。
+/// 外れた位置は文字の途中のこともあり、そのまま [`inserted_range`] に渡すと無関係な行に印が付くか、
+/// 文字列を文字の途中で切って止まる (パニックは wxDragon が握りつぶすので、その変更の後始末が黙って
+/// 飛ぶ)。成り立たないときは、呼ぶ側が行の差分 ([`changed_range`]) で決める
+fn inserted_at(old: &[u64], new: &[u64], text: &str, start: usize, len: usize) -> bool {
+    let Some(end) = start.checked_add(len).filter(|end| *end <= text.len()) else {
+        return false;
+    };
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return false;
+    }
+    // 挿入した範囲の外の行は、前と同じ内容のはず
+    let first = line_of(text, start);
+    let last = line_of(text, end);
+    if new.len() != old.len() + (last - first) || old[..first] != new[..first] {
+        return false;
+    }
+    if old[first + 1..] != new[last + 1..] {
+        return false;
+    }
+    // 挿入した範囲を抜いてつないだ 1 行が、前のその行のはず
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    let joined = format!("{}{}", &text[line_start..start], &text[end..line_end]);
+    old[first] == line_hash(&joined)
+}
+
 /// 位置 `start` に `len` バイト挿入した後のテキスト `text` で、マーカーを付ける行の範囲
-/// [first, last) を返す。
+/// [first, last) を返す。`start` と `start + len` は文字の境界であること ([`inserted_at`] で確かめる)
 ///
 /// 規則は「挿入前と比べて内容 (改行文字を除く) が変わった行、または新しくできた行」。
 /// EmEditor と同じで、改行文字そのものを入れたことは変更に数えない:
@@ -701,9 +734,12 @@ pub fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
 
 /// 行ごとのハッシュ。Scintilla と同じく "\n" で行を数え、CRLF の "\r" は無視する
 fn line_hashes(text: &str) -> Vec<u64> {
-    text.split('\n')
-        .map(|l| hash_of(l.strip_suffix('\r').unwrap_or(l)))
-        .collect()
+    text.split('\n').map(line_hash).collect()
+}
+
+/// 1 行 (改行の "\n" を除いたもの) のハッシュ。CRLF の "\r" は無視する
+fn line_hash(line: &str) -> u64 {
+    hash_of(line.strip_suffix('\r').unwrap_or(line))
 }
 
 /// 旧→新で変わった行の範囲 [first, last) を新しい行番号で返す。
@@ -860,6 +896,42 @@ mod tests {
         assert_eq!(line_hashes("a\r\nb"), line_hashes("a\nb"));
         assert_eq!(line_hashes("a\n").len(), 2);
     }
+
+    /// `old` の文書の位置 `start` に `inserted` を入れた結果で、見立て (位置 `guess` に同じ長さ) を確かめる
+    fn guess_holds(old: &str, start: usize, inserted: &str, guess: usize) -> bool {
+        let text = format!("{}{inserted}{}", &old[..start], &old[start..]);
+        inserted_at(
+            &line_hashes(old),
+            &line_hashes(&text),
+            &text,
+            guess,
+            inserted.len(),
+        )
+    }
+
+    #[test]
+    fn an_insertion_at_the_caret_is_recognised() {
+        assert!(guess_holds("hello", 4, "x", 4));
+        assert!(guess_holds("abc", 3, "\r\n", 3));
+        assert!(guess_holds("a\nz", 1, "x\ny", 1));
+        assert!(guess_holds("あい\r\nう", 3, "かな\r\n", 3));
+        // 文書の末尾 (行の並びの最後) でも添字がはみ出さない
+        assert!(guess_holds("a\nb", 3, "\nc", 3));
+        assert!(guess_holds("", 0, "あ", 0));
+    }
+
+    #[test]
+    fn an_insertion_away_from_the_caret_is_not_taken_for_one_at_the_caret() {
+        // リストのボタン: 行頭に "- " を入れるが、キャレットは行末 (位置 1) のまま。見立ての終わり
+        // (位置 3 + 2 = 5) は「あ」の途中で、そのまま切ると止まる
+        assert!(!guess_holds("a\nあ", 0, "- ", 3));
+        // 文字の境界に乗っていても、別の行への挿入は見立てと合わない
+        assert!(!guess_holds("ab\ncd\nef", 0, "x\n", 6));
+        assert!(!guess_holds("ab\ncd", 3, "xy", 0));
+        // 文書の外
+        assert!(!guess_holds("ab", 0, "x", 9));
+        assert!(!guess_holds("ab", 0, "x", usize::MAX));
+    }
 }
 
 /// 全文にスタイルを付ける。Typst は typst-syntax で解析して葉ノードごとに色分けし、Markdown は
@@ -875,13 +947,13 @@ pub fn restyle(stc: &StyledTextCtrl, text: &str, filetype: FileType) {
                 Style::Tag(tag) => style_of(tag),
                 Style::Code(tag) => code_style_of(tag),
             };
-            stc.set_styling(len as i32, style);
+            stc.set_styling(scintilla::pos(len), style);
         }
         return;
     }
     if filetype != FileType::Typ {
         stc.start_styling(0);
-        stc.set_styling(text.len() as i32, 0);
+        stc.set_styling(scintilla::pos(text.len()), 0);
         return;
     }
     let root = typst_syntax::parse(text);
@@ -890,7 +962,7 @@ pub fn restyle(stc: &StyledTextCtrl, text: &str, filetype: FileType) {
 
     stc.start_styling(0);
     for (len, style) in runs {
-        stc.set_styling(len as i32, style);
+        stc.set_styling(scintilla::pos(len), style);
     }
 }
 

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use wxdragon::id::ID_CANCEL;
+use wxdragon::id::{ID_CANCEL, ID_OK};
 use wxdragon::prelude::*;
 
 use crate::i18n::tr;
@@ -127,7 +127,7 @@ fn wait_with_dialog<T: Send + 'static>(
             match receiver.try_recv() {
                 Ok(v) => {
                     slot.set(Some(v));
-                    dialog.end_modal(ID_OK_CODE);
+                    dialog.end_modal(ID_OK);
                 }
                 Err(mpsc::TryRecvError::Empty) => rx.set(Some(receiver)),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -150,5 +150,3 @@ fn wait_with_dialog<T: Send + 'static>(
         },
     }
 }
-
-const ID_OK_CODE: i32 = wxdragon::id::ID_OK;

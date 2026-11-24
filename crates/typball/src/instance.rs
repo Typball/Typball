@@ -81,8 +81,6 @@ fn user_tag() -> String {
 
 #[cfg(windows)]
 mod imp {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use std::time::{Duration, Instant};
 
@@ -101,15 +99,12 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
     use super::{user_tag, Claim, Request};
+    use crate::win32::wide;
 
     /// 先行プロセスのパイプが現れるのを待つ上限
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     /// 要求の大きさの上限 (バイト)
     const MAX_REQUEST: usize = 1 << 20;
-
-    fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
 
     fn pipe_name() -> String {
         format!("\\\\.\\pipe\\Typball-{}", user_tag())

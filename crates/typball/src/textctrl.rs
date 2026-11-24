@@ -16,18 +16,18 @@ pub type TabWidth = fn(&Settings) -> i32;
 
 /// エディタのタブ幅 (`[editor] tab_width`)
 pub fn editor_tab_width(settings: &Settings) -> i32 {
-    settings.editor.tab_width
+    settings.editor.tab_cols()
 }
 
 /// プレビューのタブ幅 (`[preview] tab_width`)
 pub fn preview_tab_width(settings: &Settings) -> i32 {
-    settings.preview.tab_width
+    settings.preview.tab_cols()
 }
 
-/// タブ幅を `settings` の値 (1〜16 に収める) と今のフォントで設定し直す。
+/// タブ幅を `settings` の値と今のフォントで設定し直す。
 /// フォントやタブ幅の設定を替えた直後に呼ぶ
 pub fn apply_tab_width(text: &TextCtrl, settings: &Settings, width: TabWidth) {
-    set_tab_stops(text, width(settings).clamp(1, 16));
+    set_tab_stops(text, width(settings));
 }
 
 /// タブ幅を設定に合わせ、ウィンドウが別の拡大率のモニターへ移ったときも合わせ直す。

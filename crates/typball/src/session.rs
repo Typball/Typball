@@ -236,11 +236,7 @@ impl Session {
 
 /// セッションのフォルダ (設定ファイルと同じ場所の `Session`)
 pub fn dir() -> PathBuf {
-    settings::path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(DIR_NAME)
+    settings::dir().join(DIR_NAME)
 }
 
 fn session_path(dir: &Path, id: &str) -> PathBuf {

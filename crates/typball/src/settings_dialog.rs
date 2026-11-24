@@ -17,9 +17,9 @@ use crate::fileio::{Encoding, LineEnding};
 use crate::filetype::FileType;
 use crate::i18n::{self, tr, tr_args};
 use crate::settings::{
-    self, AutoIndent, Backspace, BottomWidth, Channel, ExternalChange, InstanceMode, LastTab,
-    LineNumbers, MarkdownMode, OpenMode, Panes, PanesOverride, RulerTabs, SaveMethod, SavedChanges,
-    SessionRestore, Settings, Theme, Wrap,
+    self, range, AutoIndent, Backspace, BottomWidth, Channel, ExternalChange, InstanceMode,
+    LastTab, LineNumbers, MarkdownMode, OpenMode, Panes, PanesOverride, RulerTabs, SaveMethod,
+    SavedChanges, SessionRestore, Settings, Theme, Wrap,
 };
 
 /// OK が押されたときに呼ばれる読み戻し処理の集まり
@@ -242,6 +242,42 @@ fn label(parent: &Panel, key: &str) -> StaticText {
     StaticText::builder(parent).with_label(&tr(key)).build()
 }
 
+/// グリッドに「ラベル (`key` の文言) + 部品」の 1 行を足す。`flag` は部品の置き方
+/// (左寄せなら `SizerFlag::AlignLeft`、幅いっぱいなら `SizerFlag::Expand`)
+fn add_row<W: WxWidget>(
+    panel: &Panel,
+    grid: &FlexGridSizer,
+    key: &str,
+    widget: &W,
+    flag: SizerFlag,
+) {
+    grid.add(&label(panel, key), 0, LABEL_FLAGS, 0);
+    grid.add(widget, 0, flag, 0);
+}
+
+/// 数値の入力欄。範囲は `settings::range` のもの (値を使う側の丸めと同じ) で、`value` はその範囲に丸めて入れる
+fn spin(panel: &Panel, range: range::Range, value: i32) -> SpinCtrl {
+    SpinCtrl::builder(panel)
+        .with_range(range.0, range.1)
+        .with_initial_value(range::clamp(value, range))
+        .build()
+}
+
+/// 符号なしの設定値の入力欄 ([`spin`] と同じ。範囲を超える値は上限に丸める)
+fn spin_u32(panel: &Panel, range: range::Range, value: u32) -> SpinCtrl {
+    spin(panel, range, range::clamp_u32(value, range))
+}
+
+/// 入力欄の値 (範囲に丸める)
+fn spin_value(ctrl: &SpinCtrl, range: range::Range) -> i32 {
+    range::clamp(ctrl.value(), range)
+}
+
+/// 入力欄の値を符号なしの設定値にする (範囲に丸める。範囲の下限は 0 以上)
+fn spin_value_u32(ctrl: &SpinCtrl, range: range::Range) -> u32 {
+    u32::try_from(spin_value(ctrl, range)).unwrap_or(0)
+}
+
 /// Typball に内蔵しているフォント (OS に入れなくても使える。エディタでもプレビューでも選べる)。設定のフォント一覧では、
 /// 名前の前に印を付けて一覧の先頭に並べ、OS のフォントと見分けられるようにする。設定ファイルに保存するのは、印の無い本当の名前
 /// (フォントそのものの名前は変えない: 文書を Typball の外へ持ち出したときに同じ名前で通じるように)
@@ -275,6 +311,27 @@ fn entered_font_name(text: &str) -> String {
         .map(str::trim_start)
         .unwrap_or(text)
         .to_string()
+}
+
+/// フォント名の欄 (一覧から選ぶか、手で入力する)。`initial` は今の設定の名前、`choices` は一覧に出す名前。
+///
+/// 一覧は最初にドロップダウンを開いたときに入れる (数百のフォント名を入れるのに数百 ms かかり、
+/// ダイアログが開くのが遅くなる)。まとめて追加し、描画も止めておく
+fn font_combo(panel: &Panel, initial: &str, choices: Vec<String>) -> ComboBox {
+    let combo = ComboBox::builder(panel)
+        .with_value(&shown_font_name(initial))
+        .build();
+    let filled = std::cell::Cell::new(false);
+    combo.on_dropdown(move |_| {
+        if filled.replace(true) {
+            return;
+        }
+        let refs: Vec<&str> = choices.iter().map(|s| s.as_str()).collect();
+        combo.freeze();
+        combo.append_items(&refs);
+        combo.thaw();
+    });
+    combo
 }
 
 /// フォントサイズの入力欄と、その右の「既定のフォント・サイズに戻す」ボタンを並べた行。
@@ -316,6 +373,34 @@ fn choice_with(parent: &Panel, items: Vec<String>) -> Choice {
     choice
 }
 
+/// Choice の `index` 番目を選ぶ
+fn select(choice: &Choice, index: usize) {
+    choice.set_selection(u32::try_from(index).unwrap_or(0));
+}
+
+/// Choice で選んである位置。何も選んでいなければ None (作るときに必ず選ぶので、ふつうは起きない)
+fn selected_index(choice: &Choice) -> Option<usize> {
+    choice.get_selection().and_then(|i| usize::try_from(i).ok())
+}
+
+/// 値の一覧 `all` から選ぶ Choice。項目の名前は `key` の文言で、`current` を選んでおく
+/// (`current` が一覧に無ければ先頭)
+fn enum_choice<T: Copy + PartialEq>(
+    panel: &Panel,
+    all: &[T],
+    key: fn(T) -> &'static str,
+    current: T,
+) -> Choice {
+    let choice = choice_with(panel, all.iter().map(|v| tr(key(*v))).collect());
+    select(&choice, all.iter().position(|v| *v == current).unwrap_or(0));
+    choice
+}
+
+/// [`enum_choice`] で選んである値
+fn chosen<T: Copy>(choice: &Choice, all: &[T]) -> Option<T> {
+    selected_index(choice).and_then(|i| all.get(i).copied())
+}
+
 /// 配色 (システムに従う / ライト / ダーク) の行をグリッドに足し、OK 時の読み戻しを登録する
 fn add_theme_row(
     panel: &Panel,
@@ -325,17 +410,12 @@ fn add_theme_row(
     readers: &mut Readers,
     store: fn(&mut Settings, Theme),
 ) {
-    let choice = choice_with(
-        panel,
-        Theme::ALL.iter().map(|v| tr(theme_key(*v))).collect(),
-    );
-    let selected = Theme::ALL.iter().position(|v| *v == current).unwrap_or(0);
-    choice.set_selection(selected as u32);
-    grid.add(&label(panel, label_key), 0, LABEL_FLAGS, 0);
-    grid.add(&choice, 0, SizerFlag::AlignLeft, 0);
+    let choice = enum_choice(panel, &Theme::ALL, theme_key, current);
+    add_row(panel, grid, label_key, &choice, SizerFlag::AlignLeft);
     readers.push(Box::new(move |s| {
-        let idx = choice.get_selection().unwrap_or(0) as usize;
-        store(s, Theme::ALL.get(idx).copied().unwrap_or_default());
+        if let Some(theme) = chosen(&choice, &Theme::ALL) {
+            store(s, theme);
+        }
     }));
 }
 
@@ -360,98 +440,70 @@ fn page_general(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
     let mut choices = vec![tr("settings.general.language_system")];
     choices.extend(languages.iter().map(|(_, name)| name.clone()));
     let choice = choice_with(panel, choices);
+    // 先頭の「システムに従う」のぶん 1 つずれる
     let selected = languages
         .iter()
         .position(|(code, _)| *code == current.general.language)
-        .map(|i| i as u32 + 1)
-        .unwrap_or(0);
-    choice.set_selection(selected);
-
-    grid.add(
-        &label(panel, "settings.general.language"),
-        0,
-        LABEL_FLAGS,
-        0,
+        .map_or(0, |i| i + 1);
+    select(&choice, selected);
+    add_row(
+        panel,
+        &grid,
+        "settings.general.language",
+        &choice,
+        SizerFlag::Expand,
     );
-    grid.add(&choice, 0, SizerFlag::Expand, 0);
 
-    let note = StaticText::builder(panel)
-        .with_label(&tr("settings.general.language_note"))
-        .build();
+    let note = label(panel, "settings.general.language_note");
 
     // 最後のタブを閉じたとき
-    let last_tab = choice_with(
+    let last_tab = enum_choice(panel, &LastTab::ALL, last_tab_key, current.general.last_tab);
+    add_row(
         panel,
-        LastTab::ALL.iter().map(|v| tr(last_tab_key(*v))).collect(),
+        &grid,
+        "settings.general.last_tab",
+        &last_tab,
+        SizerFlag::AlignLeft,
     );
-    let selected = LastTab::ALL
-        .iter()
-        .position(|v| *v == current.general.last_tab)
-        .unwrap_or(0);
-    last_tab.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.general.last_tab"),
-        0,
-        LABEL_FLAGS,
-        0,
-    );
-    grid.add(&last_tab, 0, SizerFlag::AlignLeft, 0);
 
     // 別に起動したとき (シングルインスタンス)
-    let instance = choice_with(
+    let instance = enum_choice(
         panel,
-        InstanceMode::ALL
-            .iter()
-            .map(|v| tr(instance_mode_key(*v)))
-            .collect(),
+        &InstanceMode::ALL,
+        instance_mode_key,
+        current.instance.mode,
     );
-    let selected = InstanceMode::ALL
-        .iter()
-        .position(|v| *v == current.instance.mode)
-        .unwrap_or(0);
-    instance.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.general.instance"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.general.instance",
+        &instance,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&instance, 0, SizerFlag::AlignLeft, 0);
 
     // セッション: 起動したときに開き直すか、過去のセッションをいくつ残すか
-    let session_restore = choice_with(
+    let session_restore = enum_choice(
         panel,
-        SessionRestore::ALL
-            .iter()
-            .map(|v| tr(session_restore_key(*v)))
-            .collect(),
+        &SessionRestore::ALL,
+        session_restore_key,
+        current.session.restore,
     );
-    let selected = SessionRestore::ALL
-        .iter()
-        .position(|v| *v == current.session.restore)
-        .unwrap_or(0);
-    session_restore.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.general.session_restore"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.general.session_restore",
+        &session_restore,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&session_restore, 0, SizerFlag::AlignLeft, 0);
-    let session_keep = SpinCtrl::builder(panel)
-        .with_range(0, 1000)
-        .with_initial_value(current.session.keep.min(1000) as i32)
-        .build();
-    grid.add(
-        &label(panel, "settings.general.session_keep"),
-        0,
-        LABEL_FLAGS,
-        0,
+    let session_keep = spin_u32(panel, range::SESSION_KEEP, current.session.keep);
+    add_row(
+        panel,
+        &grid,
+        "settings.general.session_keep",
+        &session_keep,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&session_keep, 0, SizerFlag::AlignLeft, 0);
-    let session_note = StaticText::builder(panel)
-        .with_label(&tr("settings.general.session_note"))
-        .build();
+    let session_note = label(panel, "settings.general.session_note");
 
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     sizer.add_sizer(&grid, 0, SizerFlag::Expand | SizerFlag::All, px(GAP));
@@ -467,22 +519,21 @@ fn page_general(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
     session_note.wrap(px(540));
 
     readers.push(Box::new(move |s| {
-        let idx = choice.get_selection().unwrap_or(0) as usize;
-        s.general.language = if idx == 0 {
-            i18n::SYSTEM.to_string()
-        } else {
-            languages
-                .get(idx - 1)
-                .map(|(code, _)| code.to_string())
-                .unwrap_or_else(|| i18n::SYSTEM.to_string())
-        };
-        let idx = last_tab.get_selection().unwrap_or(0) as usize;
-        s.general.last_tab = LastTab::ALL.get(idx).copied().unwrap_or_default();
-        let idx = instance.get_selection().unwrap_or(0) as usize;
-        s.instance.mode = InstanceMode::ALL.get(idx).copied().unwrap_or_default();
-        let idx = session_restore.get_selection().unwrap_or(0) as usize;
-        s.session.restore = SessionRestore::ALL.get(idx).copied().unwrap_or_default();
-        s.session.keep = session_keep.value().max(0) as u32;
+        // 先頭 (0) は「システムに従う」
+        s.general.language = selected_index(&choice)
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| languages.get(i))
+            .map_or_else(|| i18n::SYSTEM.to_string(), |(code, _)| code.to_string());
+        if let Some(value) = chosen(&last_tab, &LastTab::ALL) {
+            s.general.last_tab = value;
+        }
+        if let Some(value) = chosen(&instance, &InstanceMode::ALL) {
+            s.instance.mode = value;
+        }
+        if let Some(value) = chosen(&session_restore, &SessionRestore::ALL) {
+            s.session.restore = value;
+        }
+        s.session.keep = spin_value_u32(&session_keep, range::SESSION_KEEP);
     }));
 }
 
@@ -543,25 +594,19 @@ fn page_display(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
     );
 
     // 下のペインの幅
-    let bottom_width = choice_with(
+    let bottom_width = enum_choice(
         panel,
-        BottomWidth::ALL
-            .iter()
-            .map(|v| tr(bottom_width_key(*v)))
-            .collect(),
+        &BottomWidth::ALL,
+        bottom_width_key,
+        current.panes.bottom_width,
     );
-    let selected = BottomWidth::ALL
-        .iter()
-        .position(|v| *v == current.panes.bottom_width)
-        .unwrap_or(0);
-    bottom_width.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.display.bottom_width"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.display.bottom_width",
+        &bottom_width,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&bottom_width, 0, SizerFlag::AlignLeft, 0);
 
     // ツールバー (形式によらず全ウィンドウで共通)
     let show_toolbar = CheckBox::builder(panel)
@@ -580,8 +625,9 @@ fn page_display(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
     panel.set_sizer(sizer, true);
 
     readers.push(Box::new(move |s| {
-        let idx = bottom_width.get_selection().unwrap_or(0) as usize;
-        s.panes.bottom_width = BottomWidth::ALL.get(idx).copied().unwrap_or_default();
+        if let Some(value) = chosen(&bottom_width, &BottomWidth::ALL) {
+            s.panes.bottom_width = value;
+        }
         s.general.show_toolbar = show_toolbar.is_checked();
     }));
 }
@@ -672,28 +718,8 @@ fn editor_form(
             .map(|f| f.name.clone())
             .filter(|name| !BUILTIN_FONTS.contains(&name.as_str())),
     );
-    // 一覧は最初にドロップダウンを開いたときに入れる (数百のフォント名を入れるのに数百 ms
-    // かかり、ダイアログが開くのが遅くなる)。まとめて追加し、描画も止めておく
-    let font_face = ComboBox::builder(panel)
-        .with_value(&shown_font_name(&values.font_face))
-        .build();
-    let filled = std::rc::Rc::new(std::cell::Cell::new(false));
-    font_face.on_dropdown({
-        let filled = filled.clone();
-        move |_| {
-            if filled.replace(true) {
-                return;
-            }
-            let refs: Vec<&str> = choices.iter().map(|s| s.as_str()).collect();
-            font_face.freeze();
-            font_face.append_items(&refs);
-            font_face.thaw();
-        }
-    });
-    let font_size = SpinCtrl::builder(panel)
-        .with_range(6, 72)
-        .with_initial_value(values.font_size)
-        .build();
+    let font_face = font_combo(panel, &values.font_face, choices);
+    let font_size = spin(panel, range::FONT_SIZE, values.font_size);
     let defaults = settings::Editor::default();
     let (font_row, font_reset) = font_size_row(
         panel,
@@ -722,10 +748,7 @@ fn editor_form(
     grid.add_sizer(&font_row, 0, SizerFlag::AlignLeft, 0);
 
     // 行間: 1 行の高さに足す px
-    let line_spacing = SpinCtrl::builder(panel)
-        .with_range(0, 40)
-        .with_initial_value(values.line_spacing)
-        .build();
+    let line_spacing = spin(panel, range::LINE_SPACING, values.line_spacing);
     let line_spacing_check = head(
         "settings.editor.line_spacing",
         over_now.line_spacing.is_some(),
@@ -733,10 +756,7 @@ fn editor_form(
     );
     grid.add(&line_spacing, 0, SizerFlag::AlignLeft, 0);
 
-    let tab_width = SpinCtrl::builder(panel)
-        .with_range(1, 16)
-        .with_initial_value(values.tab_width)
-        .build();
+    let tab_width = spin(panel, range::TAB_WIDTH, values.tab_width);
     let tab_width_check = head(
         "settings.editor.tab_width",
         over_now.tab_width.is_some(),
@@ -752,7 +772,7 @@ fn editor_form(
             tr("settings.editor.tab_key_tab"),
         ],
     );
-    tab_key.set_selection(values.use_tabs as u32);
+    select(&tab_key, usize::from(values.use_tabs));
     let tab_key_check = head(
         "settings.editor.tab_key",
         over_now.use_tabs.is_some(),
@@ -761,27 +781,7 @@ fn editor_form(
     grid.add(&tab_key, 0, SizerFlag::AlignLeft, 0);
 
     // Backspace でスペースを消すときの動作: Backspace::ALL の並び順
-    let backspace = choice_with(
-        panel,
-        Backspace::ALL
-            .iter()
-            .map(|mode| {
-                tr(match mode {
-                    Backspace::Char => "settings.editor.backspace_char",
-                    Backspace::SoftTab => "settings.editor.backspace_soft_tab",
-                    Backspace::TabStop => "settings.editor.backspace_tab_stop",
-                    Backspace::FullTabStop => "settings.editor.backspace_full_tab_stop",
-                    Backspace::ToTabStop => "settings.editor.backspace_to_tab_stop",
-                    Backspace::Indent => "settings.editor.backspace_indent",
-                })
-            })
-            .collect(),
-    );
-    let selected = Backspace::ALL
-        .iter()
-        .position(|mode| *mode == values.backspace)
-        .unwrap_or(0);
-    backspace.set_selection(selected as u32);
+    let backspace = enum_choice(panel, &Backspace::ALL, backspace_key, values.backspace);
     let backspace_check = head(
         "settings.editor.backspace",
         over_now.backspace.is_some(),
@@ -790,23 +790,7 @@ fn editor_form(
     grid.add(&backspace, 0, SizerFlag::AlignLeft, 0);
 
     // 自動インデント (Enter で改行したときの字下げ): AutoIndent::ALL の並び順
-    let auto_indent = choice_with(
-        panel,
-        AutoIndent::ALL
-            .iter()
-            .map(|mode| {
-                tr(match mode {
-                    AutoIndent::None => "settings.editor.auto_indent_none",
-                    AutoIndent::Keep => "settings.editor.auto_indent_keep",
-                })
-            })
-            .collect(),
-    );
-    let selected = AutoIndent::ALL
-        .iter()
-        .position(|mode| *mode == values.auto_indent)
-        .unwrap_or(0);
-    auto_indent.set_selection(selected as u32);
+    let auto_indent = enum_choice(panel, &AutoIndent::ALL, auto_indent_key, values.auto_indent);
     let auto_indent_check = head(
         "settings.editor.auto_indent",
         over_now.auto_indent.is_some(),
@@ -815,12 +799,7 @@ fn editor_form(
     grid.add(&auto_indent, 0, SizerFlag::AlignLeft, 0);
 
     // 折り返し: Wrap::ALL の並び順。文字数は「指定文字数で折り返す」のときだけ使う
-    let wrap = choice_with(panel, Wrap::ALL.iter().map(|v| tr(wrap_key(*v))).collect());
-    let selected = Wrap::ALL
-        .iter()
-        .position(|v| *v == values.wrap)
-        .unwrap_or(1);
-    wrap.set_selection(selected as u32);
+    let wrap = enum_choice(panel, &Wrap::ALL, wrap_key, values.wrap);
     let wrap_check = head(
         "settings.editor.wrap",
         over_now.wrap.is_some(),
@@ -828,10 +807,7 @@ fn editor_form(
     );
     grid.add(&wrap, 0, SizerFlag::AlignLeft, 0);
 
-    let wrap_column = SpinCtrl::builder(panel)
-        .with_range(10, 1000)
-        .with_initial_value(values.wrap_column)
-        .build();
+    let wrap_column = spin(panel, range::WRAP_COLUMN, values.wrap_column);
     let wrap_column_check = head(
         "settings.editor.wrap_column_width",
         over_now.wrap_column.is_some(),
@@ -856,7 +832,7 @@ fn editor_form(
     } else {
         0
     };
-    ruler.set_selection(selected as u32);
+    select(&ruler, selected);
     let ruler_check = head(
         "settings.editor.ruler",
         over_now.show_ruler.is_some() || over_now.ruler_tabs.is_some(),
@@ -865,18 +841,12 @@ fn editor_form(
     grid.add(&ruler, 0, SizerFlag::AlignLeft, 0);
 
     // 行番号の位置: LineNumbers::ALL の並び順で選択肢を作る
-    let line_numbers = choice_with(
+    let line_numbers = enum_choice(
         panel,
-        LineNumbers::ALL
-            .iter()
-            .map(|v| tr(line_numbers_key(*v)))
-            .collect(),
+        &LineNumbers::ALL,
+        line_numbers_key,
+        values.line_numbers,
     );
-    let selected = LineNumbers::ALL
-        .iter()
-        .position(|v| *v == values.line_numbers)
-        .unwrap_or(1);
-    line_numbers.set_selection(selected as u32);
     let line_numbers_check = head(
         "settings.editor.line_numbers",
         over_now.line_numbers.is_some(),
@@ -899,7 +869,7 @@ fn editor_form(
     } else {
         0
     };
-    change_highlight.set_selection(selected as u32);
+    select(&change_highlight, selected);
     let change_check = head(
         "settings.editor.change_highlight",
         over_now.highlight_changes.is_some() || over_now.saved_changes.is_some(),
@@ -946,28 +916,16 @@ fn editor_form(
 
     let read: Rc<dyn Fn(&mut settings::Editor)> = Rc::new(move |e| {
         e.font_face = entered_font_name(&font_face.get_value());
-        e.font_size = font_size.value();
-        e.tab_width = tab_width.value();
-        e.line_spacing = line_spacing.value().clamp(0, 40);
-        e.use_tabs = tab_key.get_selection() == Some(1);
-        e.backspace = backspace
-            .get_selection()
-            .and_then(|i| Backspace::ALL.get(i as usize).copied())
-            .unwrap_or_default();
-        e.auto_indent = auto_indent
-            .get_selection()
-            .and_then(|i| AutoIndent::ALL.get(i as usize).copied())
-            .unwrap_or_default();
-        e.wrap = wrap
-            .get_selection()
-            .and_then(|i| Wrap::ALL.get(i as usize).copied())
-            .unwrap_or_default();
-        e.wrap_column = wrap_column.value();
-        e.line_numbers = line_numbers
-            .get_selection()
-            .and_then(|i| LineNumbers::ALL.get(i as usize).copied())
-            .unwrap_or_default();
-        let idx = change_highlight.get_selection().unwrap_or(1) as usize;
+        e.font_size = spin_value(&font_size, range::FONT_SIZE);
+        e.tab_width = spin_value(&tab_width, range::TAB_WIDTH);
+        e.line_spacing = spin_value(&line_spacing, range::LINE_SPACING);
+        e.use_tabs = selected_index(&tab_key) == Some(1);
+        e.backspace = chosen(&backspace, &Backspace::ALL).unwrap_or_default();
+        e.auto_indent = chosen(&auto_indent, &AutoIndent::ALL).unwrap_or_default();
+        e.wrap = chosen(&wrap, &Wrap::ALL).unwrap_or_default();
+        e.wrap_column = spin_value(&wrap_column, range::WRAP_COLUMN);
+        e.line_numbers = chosen(&line_numbers, &LineNumbers::ALL).unwrap_or_default();
+        let idx = selected_index(&change_highlight).unwrap_or(1);
         match CHANGE_HIGHLIGHT.get(idx).and_then(|(_, v)| *v) {
             Some(saved) => {
                 e.highlight_changes = true;
@@ -976,7 +934,7 @@ fn editor_form(
             None => e.highlight_changes = false,
         }
         // 「表示しない」を選んでも、タブ位置の示し方は残す (表示メニューで出し直したときに戻る)
-        match ruler.get_selection().unwrap_or(0) as usize {
+        match selected_index(&ruler).unwrap_or(0) {
             0 => e.show_ruler = false,
             i => {
                 e.show_ruler = true;
@@ -1163,6 +1121,24 @@ fn wrap_key(value: Wrap) -> &'static str {
     }
 }
 
+fn backspace_key(value: Backspace) -> &'static str {
+    match value {
+        Backspace::Char => "settings.editor.backspace_char",
+        Backspace::SoftTab => "settings.editor.backspace_soft_tab",
+        Backspace::TabStop => "settings.editor.backspace_tab_stop",
+        Backspace::FullTabStop => "settings.editor.backspace_full_tab_stop",
+        Backspace::ToTabStop => "settings.editor.backspace_to_tab_stop",
+        Backspace::Indent => "settings.editor.backspace_indent",
+    }
+}
+
+fn auto_indent_key(value: AutoIndent) -> &'static str {
+    match value {
+        AutoIndent::None => "settings.editor.auto_indent_none",
+        AutoIndent::Keep => "settings.editor.auto_indent_keep",
+    }
+}
+
 /// 「変更行の強調」の選択肢: (表示名のキー, 保存したときの扱い)。None は強調しない
 const CHANGE_HIGHLIGHT: [(&str, Option<SavedChanges>); 3] = [
     ("settings.editor.change_highlight_off", None),
@@ -1185,81 +1161,67 @@ fn page_files(panel: &Panel, current: &Settings, readers: &mut Readers, _dialog:
     let grid = form_grid(panel);
 
     // 新規タブの形式
-    let default_type = choice_with(
+    let default_type = enum_choice(
         panel,
-        FileType::ALL.iter().map(|t| tr(t.name_key())).collect(),
+        &FileType::ALL,
+        FileType::name_key,
+        FileType::from_extension(&current.files.default_filetype),
     );
-    let current_type = FileType::from_extension(&current.files.default_filetype);
-    let selected = FileType::ALL
-        .iter()
-        .position(|t| *t == current_type)
-        .unwrap_or(0);
-    default_type.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.files.default_filetype"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.files.default_filetype",
+        &default_type,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&default_type, 0, SizerFlag::AlignLeft, 0);
 
     // 外部で変更されたとき
-    let external = choice_with(
+    let external = enum_choice(
         panel,
-        ExternalChange::ALL
-            .iter()
-            .map(|v| tr(external_change_key(*v)))
-            .collect(),
+        &ExternalChange::ALL,
+        external_change_key,
+        current.files.external_change,
     );
-    let selected = ExternalChange::ALL
-        .iter()
-        .position(|v| *v == current.files.external_change)
-        .unwrap_or(0);
-    external.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.files.external_change"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.files.external_change",
+        &external,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&external, 0, SizerFlag::AlignLeft, 0);
 
     // 保存のしかた: 一時ファイルと入れ替える / 直接書き込む
-    let save_method = choice_with(
+    let save_method = enum_choice(
         panel,
-        SaveMethod::ALL
-            .iter()
-            .map(|v| tr(save_method_key(*v)))
-            .collect(),
+        &SaveMethod::ALL,
+        save_method_key,
+        current.files.save_method,
     );
-    let selected = SaveMethod::ALL
-        .iter()
-        .position(|v| *v == current.files.save_method)
-        .unwrap_or(0);
-    save_method.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.files.save_method"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.files.save_method",
+        &save_method,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&save_method, 0, SizerFlag::AlignLeft, 0);
 
     // 文字コード: 新規文書の既定と、UTF-8 として読めないときの既定 (先頭は「推定」)
     let encodings = Encoding::all();
     let labels: Vec<String> = encodings.iter().map(|e| e.label()).collect();
     let default_encoding = choice_with(panel, labels.clone());
-    let selected = Encoding::parse(&current.files.default_encoding)
-        .and_then(|e| encodings.iter().position(|x| *x == e))
-        .unwrap_or(0);
-    default_encoding.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.files.default_encoding"),
-        0,
-        LABEL_FLAGS,
-        0,
+    select(
+        &default_encoding,
+        Encoding::parse(&current.files.default_encoding)
+            .and_then(|e| encodings.iter().position(|x| *x == e))
+            .unwrap_or(0),
     );
-    grid.add(&default_encoding, 0, SizerFlag::AlignLeft, 0);
+    add_row(
+        panel,
+        &grid,
+        "settings.files.default_encoding",
+        &default_encoding,
+        SizerFlag::AlignLeft,
+    );
 
     // 新規文書の改行コード (先頭は「OS の標準」)
     let mut eol_labels = vec![tr_args(
@@ -1268,59 +1230,55 @@ fn page_files(panel: &Panel, current: &Settings, readers: &mut Readers, _dialog:
     )];
     eol_labels.extend(LineEnding::ALL.iter().map(|e| tr(e.label_key())));
     let default_line_ending = choice_with(panel, eol_labels);
-    let selected = LineEnding::parse(&current.files.default_line_ending)
-        .and_then(|e| LineEnding::ALL.iter().position(|x| *x == e))
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    default_line_ending.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.files.default_line_ending"),
-        0,
-        LABEL_FLAGS,
-        0,
+    select(
+        &default_line_ending,
+        LineEnding::parse(&current.files.default_line_ending)
+            .and_then(|e| LineEnding::ALL.iter().position(|x| *x == e))
+            .map_or(0, |i| i + 1),
     );
-    grid.add(&default_line_ending, 0, SizerFlag::AlignLeft, 0);
+    add_row(
+        panel,
+        &grid,
+        "settings.files.default_line_ending",
+        &default_line_ending,
+        SizerFlag::AlignLeft,
+    );
 
     let mut fallback_labels = vec![tr("settings.files.fallback_auto")];
     fallback_labels.extend(labels);
     let fallback_encoding = choice_with(panel, fallback_labels);
-    let selected = Encoding::parse(&current.files.fallback_encoding)
-        .and_then(|e| encodings.iter().position(|x| *x == e))
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    fallback_encoding.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.files.fallback_encoding"),
-        0,
-        LABEL_FLAGS,
-        0,
+    select(
+        &fallback_encoding,
+        Encoding::parse(&current.files.fallback_encoding)
+            .and_then(|e| encodings.iter().position(|x| *x == e))
+            .map_or(0, |i| i + 1),
     );
-    grid.add(&fallback_encoding, 0, SizerFlag::AlignLeft, 0);
+    add_row(
+        panel,
+        &grid,
+        "settings.files.fallback_encoding",
+        &fallback_encoding,
+        SizerFlag::AlignLeft,
+    );
 
     // 大きなファイルの扱い (MB)。ラベルが長いので別の表にして、上の選択肢をその幅で右へ押し出さない
     let size_grid = form_grid(panel);
-    let large_mb = SpinCtrl::builder(panel)
-        .with_range(0, 100_000)
-        .with_initial_value(current.files.large_file_mb as i32)
-        .build();
-    size_grid.add(
-        &label(panel, "settings.files.large_file_mb"),
-        0,
-        LABEL_FLAGS,
-        0,
+    let large_mb = spin_u32(panel, range::FILE_MB, current.files.large_file_mb);
+    add_row(
+        panel,
+        &size_grid,
+        "settings.files.large_file_mb",
+        &large_mb,
+        SizerFlag::AlignLeft,
     );
-    size_grid.add(&large_mb, 0, SizerFlag::AlignLeft, 0);
-    let max_mb = SpinCtrl::builder(panel)
-        .with_range(0, 100_000)
-        .with_initial_value(current.files.max_file_mb as i32)
-        .build();
-    size_grid.add(
-        &label(panel, "settings.files.max_file_mb"),
-        0,
-        LABEL_FLAGS,
-        0,
+    let max_mb = spin_u32(panel, range::FILE_MB, current.files.max_file_mb);
+    add_row(
+        panel,
+        &size_grid,
+        "settings.files.max_file_mb",
+        &max_mb,
+        SizerFlag::AlignLeft,
     );
-    size_grid.add(&max_mb, 0, SizerFlag::AlignLeft, 0);
 
     // 新規文書の番号
     let numbering = CheckBox::builder(panel)
@@ -1346,39 +1304,26 @@ fn page_files(panel: &Panel, current: &Settings, readers: &mut Readers, _dialog:
     panel.set_sizer(sizer, true);
 
     readers.push(Box::new(move |s| {
-        s.files.default_filetype = default_type
-            .get_selection()
-            .and_then(|i| FileType::ALL.get(i as usize))
-            .map(|t| t.extension().to_string())
-            .unwrap_or_else(|| "txt".to_string());
-        s.files.external_change = external
-            .get_selection()
-            .and_then(|i| ExternalChange::ALL.get(i as usize).copied())
-            .unwrap_or_default();
-        s.files.save_method = save_method
-            .get_selection()
-            .and_then(|i| SaveMethod::ALL.get(i as usize).copied())
-            .unwrap_or_default();
+        s.files.default_filetype = chosen(&default_type, &FileType::ALL)
+            .unwrap_or(FileType::Txt)
+            .extension()
+            .to_string();
+        s.files.external_change = chosen(&external, &ExternalChange::ALL).unwrap_or_default();
+        s.files.save_method = chosen(&save_method, &SaveMethod::ALL).unwrap_or_default();
         s.files.untitled_numbering = numbering.is_checked();
-        s.files.default_encoding = default_encoding
-            .get_selection()
-            .and_then(|i| encodings.get(i as usize))
-            .map(|e| e.id())
-            .unwrap_or_else(|| "utf-8".to_string());
-        s.files.default_line_ending = default_line_ending
-            .get_selection()
-            .and_then(|i| (i as usize).checked_sub(1))
+        s.files.default_encoding =
+            chosen(&default_encoding, &encodings).map_or_else(|| "utf-8".to_string(), |e| e.id());
+        // どちらも先頭 (0) は「自動」
+        s.files.default_line_ending = selected_index(&default_line_ending)
+            .and_then(|i| i.checked_sub(1))
             .and_then(|i| LineEnding::ALL.get(i))
-            .map(|e| e.id().to_string())
-            .unwrap_or_else(|| "auto".to_string());
-        s.files.fallback_encoding = fallback_encoding
-            .get_selection()
-            .filter(|i| *i > 0)
-            .and_then(|i| encodings.get(i as usize - 1))
-            .map(|e| e.id())
-            .unwrap_or_else(|| "auto".to_string());
-        s.files.large_file_mb = large_mb.value().max(0) as u32;
-        s.files.max_file_mb = max_mb.value().max(0) as u32;
+            .map_or_else(|| "auto".to_string(), |e| e.id().to_string());
+        s.files.fallback_encoding = selected_index(&fallback_encoding)
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| encodings.get(i))
+            .map_or_else(|| "auto".to_string(), |e| e.id());
+        s.files.large_file_mb = spin_value_u32(&large_mb, range::FILE_MB);
+        s.files.max_file_mb = spin_value_u32(&max_mb, range::FILE_MB);
         s.files.recovery_backup = recovery.is_checked();
     }));
 }
@@ -1404,13 +1349,9 @@ fn page_filetype_tbdg(panel: &Panel, current: &Settings, readers: &mut Readers, 
     let px = |v: i32| panel.from_dip_int(v);
     let ft = FileType::Tbdg;
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
-    let intro = StaticText::builder(panel)
-        .with_label(&tr("settings.files.diagram_intro"))
-        .build();
+    let intro = label(panel, "settings.files.diagram_intro");
     sizer.add(&intro, 0, SizerFlag::Expand | SizerFlag::All, px(GAP));
-    let note = StaticText::builder(panel)
-        .with_label(&tr("settings.files.open_note"))
-        .build();
+    let note = label(panel, "settings.files.open_note");
     sizer.add(
         &note,
         0,
@@ -1525,9 +1466,7 @@ fn page_filetype(
         panes.show_actionbar,
         ft.has_actionbar(),
     );
-    let panes_note = StaticText::builder(panel)
-        .with_label(&tr("settings.files.panes_note"))
-        .build();
+    let panes_note = label(panel, "settings.files.panes_note");
     sizer.add(
         &panes_note,
         0,
@@ -1553,9 +1492,7 @@ fn page_filetype(
             panes.sync_scroll_to_editor,
             true,
         );
-        let note = StaticText::builder(panel)
-            .with_label(&tr("settings.files.sync_note"))
-            .build();
+        let note = label(panel, "settings.files.sync_note");
         sizer.add(
             &note,
             0,
@@ -1573,9 +1510,7 @@ fn page_filetype(
             ft.open_mode(current) == OpenMode::Viewer,
             true,
         );
-        let note = StaticText::builder(panel)
-            .with_label(&tr("settings.files.open_note"))
-            .build();
+        let note = label(panel, "settings.files.open_note");
         sizer.add(
             &note,
             0,
@@ -1675,33 +1610,15 @@ fn page_preview(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
             .map(|f| f.name.clone())
             .filter(|name| !BUILTIN_FONTS.contains(&name.as_str())),
     );
-    let font_face = ComboBox::builder(panel)
-        .with_value(&shown_font_name(&current.preview.font_face))
-        .build();
-    let filled = std::rc::Rc::new(std::cell::Cell::new(false));
-    font_face.on_dropdown({
-        let filled = filled.clone();
-        move |_| {
-            if filled.replace(true) {
-                return;
-            }
-            let refs: Vec<&str> = choices.iter().map(|s| s.as_str()).collect();
-            font_face.freeze();
-            font_face.append_items(&refs);
-            font_face.thaw();
-        }
-    });
-    grid.add(
-        &label(panel, "settings.preview.font_face"),
-        0,
-        LABEL_FLAGS,
-        0,
+    let font_face = font_combo(panel, &current.preview.font_face, choices);
+    add_row(
+        panel,
+        &grid,
+        "settings.preview.font_face",
+        &font_face,
+        SizerFlag::Expand,
     );
-    grid.add(&font_face, 0, SizerFlag::Expand, 0);
-    let font_size = SpinCtrl::builder(panel)
-        .with_range(6, 72)
-        .with_initial_value(current.preview.font_size)
-        .build();
+    let font_size = spin(panel, range::FONT_SIZE, current.preview.font_size);
     grid.add(
         &label(panel, "settings.preview.font_size"),
         0,
@@ -1723,46 +1640,33 @@ fn page_preview(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
         0,
     );
     // タブ幅 (プレビューウィンドウのテキスト表示と Markdown のコード)。エディタのタブ幅とは別
-    let tab_width = SpinCtrl::builder(panel)
-        .with_range(1, 16)
-        .with_initial_value(current.preview.tab_width)
-        .build();
-    grid.add(
-        &label(panel, "settings.preview.tab_width"),
-        0,
-        LABEL_FLAGS,
-        0,
+    let tab_width = spin(panel, range::TAB_WIDTH, current.preview.tab_width);
+    add_row(
+        panel,
+        &grid,
+        "settings.preview.tab_width",
+        &tab_width,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&tab_width, 0, SizerFlag::AlignLeft, 0);
-    let font_note = StaticText::builder(panel)
-        .with_label(&tr("settings.preview.font_note"))
-        .build();
+    let font_note = label(panel, "settings.preview.font_note");
 
     // Markdown のプレビュー方式
-    let mode = choice_with(
+    let mode = enum_choice(
         panel,
-        MarkdownMode::ALL
-            .iter()
-            .map(|m| tr(markdown_mode_key(*m)))
-            .collect(),
+        &MarkdownMode::ALL,
+        markdown_mode_key,
+        current.preview.markdown_mode,
     );
-    let selected = MarkdownMode::ALL
-        .iter()
-        .position(|m| *m == current.preview.markdown_mode)
-        .unwrap_or(0);
-    mode.set_selection(selected as u32);
-    grid.add(
-        &label(panel, "settings.preview.markdown_mode"),
-        0,
-        LABEL_FLAGS,
-        0,
+    add_row(
+        panel,
+        &grid,
+        "settings.preview.markdown_mode",
+        &mode,
+        SizerFlag::AlignLeft,
     );
-    grid.add(&mode, 0, SizerFlag::AlignLeft, 0);
 
     // サイトモードのジェネレーターの定義 (検出の条件・コマンド・URL) は子ページ (page_site) で決める
-    let note = StaticText::builder(panel)
-        .with_label(&tr("settings.preview.site_note"))
-        .build();
+    let note = label(panel, "settings.preview.site_note");
 
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     sizer.add_sizer(&grid, 0, SizerFlag::Expand | SizerFlag::All, px(GAP));
@@ -1791,12 +1695,9 @@ fn page_preview(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
         } else {
             face
         };
-        s.preview.font_size = font_size.value().clamp(6, 72);
-        s.preview.tab_width = tab_width.value().clamp(1, 16);
-        s.preview.markdown_mode = mode
-            .get_selection()
-            .and_then(|i| MarkdownMode::ALL.get(i as usize).copied())
-            .unwrap_or_default();
+        s.preview.font_size = spin_value(&font_size, range::FONT_SIZE);
+        s.preview.tab_width = spin_value(&tab_width, range::TAB_WIDTH);
+        s.preview.markdown_mode = chosen(&mode, &MarkdownMode::ALL).unwrap_or_default();
     }));
 }
 
@@ -1854,9 +1755,7 @@ fn page_site(panel: &Panel, current: &Settings, readers: &mut Readers, _dialog: 
     let list = Rc::new(RefCell::new(list));
     let selected = Rc::new(std::cell::Cell::new(0usize));
 
-    let intro = StaticText::builder(panel)
-        .with_label(&tr("settings.site.intro"))
-        .build();
+    let intro = label(panel, "settings.site.intro");
 
     let choice = choice_with(panel, list.borrow().iter().map(generator_label).collect());
     choice.set_selection(0);
@@ -1919,9 +1818,7 @@ fn page_site(panel: &Panel, current: &Settings, readers: &mut Readers, _dialog: 
         Some("settings.site.page_urls_tip"),
     );
 
-    let note = StaticText::builder(panel)
-        .with_label(&tr("settings.site.note"))
-        .build();
+    let note = label(panel, "settings.site.note");
 
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     sizer.add(&intro, 0, SizerFlag::All, px(GAP));
@@ -2016,7 +1913,7 @@ fn page_site(panel: &Panel, current: &Settings, readers: &mut Readers, _dialog: 
                 choice.append(item);
             }
             choice.thaw();
-            choice.set_selection(index as u32);
+            select(&choice, index);
             selected.set(index);
             show();
         }
@@ -2221,14 +2118,10 @@ fn assoc_labels() -> assoc::Labels {
 /// 関連付けの操作の結果を受けて、失敗なら知らせる
 fn assoc_report(dialog: &Dialog, result: Result<(), String>) {
     if let Err(error) = result {
-        MessageDialog::builder(
+        crate::dialogs::error(
             dialog,
             &tr_args("settings.assoc.error", &[("error", &error)]),
-            "Typball",
-        )
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
-        .build()
-        .show_modal();
+        );
     }
 }
 
@@ -2247,9 +2140,7 @@ fn page_assoc(panel: &Panel, _current: &Settings, _readers: &mut Readers, dialog
     let caps = assoc::capabilities();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
 
-    let intro = StaticText::builder(panel)
-        .with_label(&tr("settings.assoc.intro"))
-        .build();
+    let intro = label(panel, "settings.assoc.intro");
     sizer.add(&intro, 0, SizerFlag::Expand | SizerFlag::All, px(GAP));
 
     // 登録する Typball の場所 (開発版とインストール版のように複数あるとき、どれを登録するのかが分かるように)
@@ -2569,23 +2460,26 @@ fn page_update(panel: &Panel, current: &Settings, readers: &mut Readers, dialog:
     check.set_value(current.update.check_on_startup);
 
     let grid = form_grid(panel);
-    let channel = choice_with(
+    let channel = enum_choice(panel, &Channel::ALL, channel_key, current.update.channel);
+    add_row(
         panel,
-        Channel::ALL.iter().map(|c| tr(channel_key(*c))).collect(),
+        &grid,
+        "settings.update.channel",
+        &channel,
+        SizerFlag::AlignLeft,
     );
-    let selected = Channel::ALL
-        .iter()
-        .position(|c| *c == current.update.channel)
-        .unwrap_or(0);
-    channel.set_selection(selected as u32);
-    grid.add(&label(panel, "settings.update.channel"), 0, LABEL_FLAGS, 0);
-    grid.add(&channel, 0, SizerFlag::AlignLeft, 0);
-    let interval = SpinCtrl::builder(panel)
-        .with_range(1, 24 * 30)
-        .with_initial_value(current.update.interval_hours.clamp(1, 24 * 30) as i32)
-        .build();
-    grid.add(&label(panel, "settings.update.interval"), 0, LABEL_FLAGS, 0);
-    grid.add(&interval, 0, SizerFlag::AlignLeft, 0);
+    let interval = spin_u32(
+        panel,
+        range::UPDATE_INTERVAL_HOURS,
+        current.update.interval_hours,
+    );
+    add_row(
+        panel,
+        &grid,
+        "settings.update.interval",
+        &interval,
+        SizerFlag::AlignLeft,
+    );
 
     let version = crate::update::version_label();
     let note = StaticText::builder(panel)
@@ -2620,11 +2514,8 @@ fn page_update(panel: &Panel, current: &Settings, readers: &mut Readers, dialog:
 
     readers.push(Box::new(move |s| {
         s.update.check_on_startup = check.get_value();
-        s.update.channel = channel
-            .get_selection()
-            .and_then(|i| Channel::ALL.get(i as usize).copied())
-            .unwrap_or_default();
-        s.update.interval_hours = interval.value().max(1) as u32;
+        s.update.channel = chosen(&channel, &Channel::ALL).unwrap_or_default();
+        s.update.interval_hours = spin_value_u32(&interval, range::UPDATE_INTERVAL_HOURS);
     }));
 }
 

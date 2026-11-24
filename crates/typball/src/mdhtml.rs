@@ -530,9 +530,11 @@ pub fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+        // `%` の後ろはバイトで見る: 文字列のまま 2 バイト切り出すと、後ろが日本語 (「100%達成.png」) の
+        // とき文字の途中で切って止まる
+        if let [b'%', hi, lo, ..] = bytes[i..] {
+            if let (Some(hi), Some(lo)) = (hex_value(hi), hex_value(lo)) {
+                out.push(hi << 4 | lo);
                 i += 3;
                 continue;
             }
@@ -541,6 +543,11 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 16 進数の 1 桁の値 (それ以外の文字は None)
+fn hex_value(digit: u8) -> Option<u8> {
+    char::from(digit).to_digit(16).map(|v| v as u8)
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -768,6 +775,25 @@ mod tests {
         let s = "a b/日本語.png";
         assert_eq!(percent_decode(&percent_encode_path(s)), s);
         assert_eq!(percent_decode("%41%zz"), "A%zz");
+        assert_eq!(percent_decode("a%41"), "aA");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%"), "%");
+        // 符号は 16 進数ではない
+        assert_eq!(percent_decode("%+F"), "%+F");
+    }
+
+    /// `%` の後ろが日本語でも止まらない (そのまま残す)
+    #[test]
+    fn percent_sign_before_a_multibyte_character() {
+        assert_eq!(percent_decode("100%達成.png"), "100%達成.png");
+        assert_eq!(percent_decode("a%é"), "a%é");
+        assert_eq!(percent_decode("%2達"), "%2達");
+        let base = Path::new("C:\\docs\\post");
+        let out = render(
+            "![a](/images/売上100%達成.png) ![b](../img/100%達成.png)",
+            &ctx(Some(base)),
+        );
+        assert!(out.body.contains("<img"), "{}", out.body);
     }
 
     #[test]

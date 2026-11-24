@@ -14,7 +14,7 @@ use std::time::SystemTime;
 
 use crate::fileio::{self, DecodeOptions, Encoding, LineEnding};
 use crate::filetype::FileType;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::settings;
 
 #[derive(Debug, Clone)]
@@ -85,13 +85,45 @@ pub struct Loaded {
     pub binary: bool,
 }
 
+/// 1 つの文書として扱えるテキストの大きさの上限 (UTF-8 のバイト数)。
+///
+/// エディタ (wxStyledTextCtrl) の位置・長さは C++ の `int` で、Rust 側でも `i32` で受け渡す。これを超える
+/// テキストを入れると位置が負に回り込むので、設定 `files.max_file_mb` (0 = 無制限にもできる) とは別に、
+/// 読み込みの最後で必ず確かめる。ディスク上の大きさではなく UTF-8 にした後の大きさで決まる
+/// (Shift_JIS の半角カナや UTF-16 の日本語は、UTF-8 にすると最大 1.5〜3 倍になる)
+pub const MAX_TEXT_BYTES: usize = i32::MAX as usize;
+
+const BYTES_PER_MB: u64 = 1024 * 1024;
+
+/// バイト数 → メッセージに出す MB (切り捨て)
+fn mb(bytes: u64) -> String {
+    (bytes / BYTES_PER_MB).to_string()
+}
+
+/// 設定 `files.max_file_mb` を超えるファイルなら、その旨のエラー。読む前に確かめる (同期で読む
+/// プレビューウィンドウ用。エディタは window.rs がダイアログで断る)
+fn check_size(path: &Path, settings: &settings::Settings) -> io::Result<()> {
+    let Some(max) = settings.files.max_file_bytes() else {
+        return Ok(());
+    };
+    let size = fs::metadata(path)?.len();
+    if size <= max {
+        return Ok(());
+    }
+    Err(io::Error::other(tr_args(
+        "dialog.too_large_short",
+        &[("size", &mb(size)), ("max", &mb(max))],
+    )))
+}
+
 /// ファイルを読んで文書にする。GUI に触らないので別スレッドから呼べる
 pub fn load(path: &Path, options: DecodeOptions) -> io::Result<Loaded> {
     // 更新時刻は読む前に取る: 読んでいる間に書き換えられても次の確認で気付ける
     let stamp = Stamp::of(path);
     let bytes = fs::read(path)?;
+    let filetype = FileType::from_path(path);
     // 図 (.tbdg) の中身は SVG で、書くときは必ず UTF-8。推定に任せず UTF-8 として読む
-    let options = if FileType::from_path(path).is_diagram() {
+    let options = if filetype.is_diagram() {
         DecodeOptions {
             forced: Some(Encoding::UTF8),
             ..options
@@ -100,16 +132,23 @@ pub fn load(path: &Path, options: DecodeOptions) -> io::Result<Loaded> {
         options
     };
     let decoded = fileio::decode(bytes, options);
+    if decoded.text.len() > MAX_TEXT_BYTES {
+        return Err(io::Error::other(tr_args(
+            "dialog.too_large_for_editor",
+            &[
+                ("size", &mb(decoded.text.len() as u64)),
+                ("max", &mb(MAX_TEXT_BYTES as u64)),
+            ],
+        )));
+    }
     let doc = Document {
         path: Some(path.to_path_buf()),
-        filetype: FileType::from_path(path),
+        filetype,
         untitled: 0,
         stamp,
         encoding: decoded.encoding,
         // 図は UTF-8 と決まっているだけで、利用者が文字コードを指定したわけではない
-        forced_encoding: options
-            .forced
-            .filter(|_| !FileType::from_path(path).is_diagram()),
+        forced_encoding: options.forced.filter(|_| !filetype.is_diagram()),
         lossy: decoded.lossy,
     };
     Ok(Loaded {
@@ -152,9 +191,11 @@ impl Document {
         }
     }
 
-    /// ファイルを読み、文書とテキストを返す (同期。プレビューウィンドウ用)
-    pub fn open(path: &Path, options: DecodeOptions) -> io::Result<(Self, String)> {
-        let loaded = load(path, options)?;
+    /// ファイルを読み、文書とテキストを返す (同期。プレビューウィンドウ用)。設定の上限を超える大きさなら
+    /// 読まずにエラー
+    pub fn open(path: &Path, settings: &settings::Settings) -> io::Result<(Self, String)> {
+        check_size(path, settings)?;
+        let loaded = load(path, decode_options(settings))?;
         Ok((loaded.doc, loaded.text))
     }
 
@@ -166,11 +207,13 @@ impl Document {
         }
     }
 
-    /// 現在のパスから同期で読み直す (プレビューウィンドウ用。エディタは window.rs が別スレッドで読む)
+    /// 現在のパスから同期で読み直す (プレビューウィンドウ用。エディタは window.rs が別スレッドで読む)。
+    /// 開いた後に設定の上限を超えて育ったファイル (書き足されるログなど) は、読まずにエラー
     pub fn reload(&mut self, settings: &settings::Settings) -> io::Result<String> {
         let Some(path) = self.path.clone() else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "untitled"));
         };
+        check_size(&path, settings)?;
         let loaded = load(&path, self.reload_options(settings))?;
         self.apply_reloaded(&loaded);
         Ok(loaded.text)

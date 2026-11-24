@@ -20,7 +20,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +31,7 @@ use wxdragon::ffi;
 use wxdragon::prelude::*;
 use wxdragon::widgets::webview::{WebView, WebViewBackend, WebViewHandlerResponse};
 
-use crate::editor::rgb;
+use crate::editor::{hash_of, rgb};
 use crate::filetype::FileType;
 use crate::i18n::{tr, tr_args};
 use crate::mdhtml;
@@ -106,16 +106,15 @@ struct ModeBar {
 /// スクロールの同期の設定 (`[filetypes.md] sync_scroll_to_preview` / `sync_scroll_to_editor`) を反転して保存する。
 /// 「設定 → ファイル → Markdown」のチェックボックスと同じ項目
 fn toggle_sync_setting(to_editor: bool) {
-    let mut s = settings::get();
-    let now = FileType::Md.panes(&s);
-    let entry = FileType::Md.overrides_mut(&mut s);
-    if to_editor {
-        entry.sync_scroll_to_editor = Some(!now.sync_scroll_to_editor);
-    } else {
-        entry.sync_scroll_to_preview = Some(!now.sync_scroll_to_preview);
-    }
-    settings::set(s.clone());
-    let _ = s.save();
+    settings::update(|s| {
+        let now = FileType::Md.panes(s);
+        let entry = FileType::Md.overrides_mut(s);
+        if to_editor {
+            entry.sync_scroll_to_editor = Some(!now.sync_scroll_to_editor);
+        } else {
+            entry.sync_scroll_to_preview = Some(!now.sync_scroll_to_preview);
+        }
+    });
 }
 
 pub struct WebPreview {
@@ -354,6 +353,17 @@ impl WebPreview {
     fn bind_events(self: &Rc<Self>) {
         let weak: Weak<Self> = Rc::downgrade(self);
         if let Some(wv) = self.webview {
+            // 文書に書かれた HTML から、ほかのページへ移動させない
+            guard_navigation(&wv, {
+                let weak = weak.clone();
+                move |url| {
+                    weak.upgrade().is_none_or(|this| {
+                        let site_shown =
+                            this.mode.get() == Mode::Site && this.shown_url.borrow().is_some();
+                        navigation_allowed(url, &this.page_url(), site_shown)
+                    })
+                }
+            });
             // 殻ページが読み終わったら最新の本文を流し込む
             wv.on_loaded({
                 let weak = weak.clone();
@@ -551,6 +561,7 @@ impl WebPreview {
             Mode::Markdown => {
                 self.loaded.set(false);
                 *self.failed_log.borrow_mut() = None;
+                *self.shown_url.borrow_mut() = None;
                 self.set_label("");
                 wv.load_url(&self.page_url());
             }
@@ -618,6 +629,8 @@ impl WebPreview {
             choice.set_selection(0);
         }
         self.loaded.set(false);
+        // サイトのページはもう出していない (殻ページからの移動を止める印。`navigation_allowed`)
+        *self.shown_url.borrow_mut() = None;
         if let Some(wv) = self.webview {
             wv.load_url(&self.page_url());
         }
@@ -693,10 +706,11 @@ impl WebPreview {
 
     /// 開発サーバーのページを表示する
     fn show_site(&self, url: &str) {
+        // 先に印を付ける: 移動してよいかの判定 (`navigation_allowed`) が、読み込みの途中で見に来る
+        *self.shown_url.borrow_mut() = Some(url.to_string());
         if let Some(wv) = self.webview {
             wv.load_url(url);
         }
-        *self.shown_url.borrow_mut() = Some(url.to_string());
     }
 
     /// Markdown を変換して表示を更新する (Markdown モードのとき)
@@ -746,24 +760,16 @@ impl WebPreview {
     /// スクリプト (sitesync.js) に渡す。スクリプトがページの要素と突き合わせて、行との対応点を作る。
     /// `force` でなければ、前に渡したものと同じなら渡さない
     fn push_site_source(&self, force: bool) {
-        use std::hash::{Hash, Hasher};
         let Some(wv) = self.webview else {
             return;
         };
-        let body = docs()
-            .lock()
-            .unwrap()
-            .get(&self.id)
-            .map(|d| d.body.clone())
-            .unwrap_or_default();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        body.hash(&mut hasher);
-        let hash = hasher.finish();
+        let body = self.body();
+        let hash = hash_of(&body);
         if !force && self.site_source.get() == Some(hash) {
             return;
         }
         self.site_source.set(Some(hash));
-        let json = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_string());
+        let json = js_string(&body);
         let lines = self.source_lines.get();
         run_script_async(
             &wv,
@@ -771,18 +777,22 @@ impl WebPreview {
         );
     }
 
+    /// いまの本文 (変換した HTML)
+    fn body(&self) -> String {
+        docs()
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .map(|d| d.body.clone())
+            .unwrap_or_default()
+    }
+
     /// 最新の本文をページに流し込む (結果は待たない。スクリプトは送った順に実行される)
     fn flush(&self) {
         let Some(wv) = self.webview else {
             return;
         };
-        let body = docs()
-            .lock()
-            .unwrap()
-            .get(&self.id)
-            .map(|d| d.body.clone())
-            .unwrap_or_default();
-        let json = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_string());
+        let json = js_string(&self.body());
         // 行数も渡す (スクロール同期で、最後のブロックから文書の末尾までの配分に使う)
         let lines = self.source_lines.get();
         run_script_async(
@@ -879,7 +889,6 @@ fn sync_log(text: &str) {
 
 /// front matter (先頭の `---` か `+++` で囲んだ部分) のハッシュ。無ければ、空のもののハッシュ
 fn front_matter_hash(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
     let mut lines = text.lines();
     let mut block = String::new();
     if let Some(open) = lines.next().map(str::trim_end) {
@@ -893,9 +902,7 @@ fn front_matter_hash(text: &str) -> u64 {
             }
         }
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    block.hash(&mut hasher);
-    hasher.finish()
+    hash_of(&block)
 }
 
 /// URL を既定のブラウザで開く
@@ -913,6 +920,12 @@ pub fn open_external(url: &str) {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };
     let _ = result;
+}
+
+/// 文字列を、スクリプトに埋め込む JavaScript の文字列リテラル (引用符付き) にする。
+/// JSON の文字列はそのまま JavaScript の文字列リテラルとして読める (長さの上限は無い)
+pub fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// スクリプトを実行し、結果は待たない。wx の `RunScript` (wxDragon の `run_script`) は使わないこと:
@@ -1040,6 +1053,10 @@ impl PdfExport {
         // 知らせが来ないとき (ページのスクリプトが動かなかったとき) に待ち続けないよう、読み込みの 10 秒後にも
         // 同じ知らせを出させる
         webview.add_script_message_handler(MESSAGE_HANDLER);
+        guard_navigation(&webview, {
+            let url = url.clone();
+            move |to| navigation_allowed(to, &url, false)
+        });
         webview.on_loaded({
             let url = url.clone();
             move |event| {
@@ -1211,7 +1228,7 @@ fn resolve_file(doc: &DocState, rest: &str) -> Option<PathBuf> {
     }
     if let Some(p) = rest.strip_prefix("~root/") {
         let rel = Path::new(p);
-        if !is_plain_relative(rel) {
+        if !site::is_plain_relative(rel) {
             return None;
         }
         return doc
@@ -1221,17 +1238,11 @@ fn resolve_file(doc: &DocState, rest: &str) -> Option<PathBuf> {
             .find(|f| f.is_file());
     }
     let rel = Path::new(rest);
-    if !is_plain_relative(rel) {
+    if !site::is_plain_relative(rel) {
         return None;
     }
     let file = doc.base_dir.as_ref()?.join(rel);
     file.is_file().then_some(file)
-}
-
-/// `..` や絶対パス、ドライブ文字を含まない相対パスか
-fn is_plain_relative(path: &Path) -> bool {
-    path.components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 /// 絶対パスで読めるのは画像・フォント・メディアなど表示用のファイルだけ
@@ -1265,7 +1276,9 @@ fn mime_for(path: &Path) -> &'static str {
         Some("apng") => "image/apng",
         Some("css") => "text/css",
         Some("js") => "application/javascript",
-        Some("html" | "htm") => "text/html",
+        // 文書のフォルダの HTML は、HTML としては渡さない (プレビューの中で別のページとして開かせない。
+        // 殻ページは `serve` が自分で text/html を付ける)
+        Some("html" | "htm") => "text/plain; charset=utf-8",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
         Some("ttf") => "font/ttf",
@@ -1283,23 +1296,37 @@ fn mime_for(path: &Path) -> &'static str {
 }
 
 /// 殻ページ。本文は最初から埋め込み、以降は `typball.update` で差し替える。
-/// CSP で外部スクリプトとインラインスクリプトを止める (Markdown に書かれた `<script>` は動かない)
+///
+/// 本文は Markdown に書かれた HTML をそのまま含むので、信用できない (よそから持ってきた文書を開くこともある)。
+/// CSP で、文書の側のスクリプトと埋め込みを止める:
+/// - `script-src` は使い捨ての印 (nonce) を持つスクリプトだけ。Typball のスクリプト 2 つに付ける。印はページを作る
+///   たびに変わるので、文書の `<script>` は付けられない。`'self'` にはしない: 文書のフォルダのファイルも同じ
+///   ホストから配るので、`<script src="x.js">` が隣の JS を実行できてしまう (2026-11-24 に実機で確認)。
+///   `'strict-dynamic'` は、印を持つスクリプトが後から足すスクリプト (preview.js が読む Mermaid) を通すため
+/// - `frame-src` / `object-src` は無し: 文書のフォルダの HTML や SVG を `<iframe>` / `<object>` に読ませると、
+///   その中のスクリプトがこの CSP の外で動き、親のページにも触れる
+/// - `base-uri` は無し: `<base>` で相対 URL の基準を変えさせない
+///
+/// ページの外への移動は [`navigation_allowed`] が止める (`<meta http-equiv="refresh">` は CSP では止まらない)
 fn page_html(doc: &DocState) -> String {
     format!(
         concat!(
             "<!DOCTYPE html><html data-theme=\"{theme}\"><head><meta charset=\"utf-8\">",
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; ",
             "img-src 'self' data: https: http:; media-src 'self' data: https: http:; ",
-            "style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; ",
-            "connect-src 'none'; form-action 'none'\">",
+            "style-src 'self' 'unsafe-inline'; font-src 'self' data:; ",
+            "script-src 'nonce-{nonce}' 'strict-dynamic'; ",
+            "connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; ",
+            "base-uri 'none'\">",
             "<title>{title}</title>",
             "<link rel=\"stylesheet\" href=\"/assets/preview.css\">",
             "<style>{font_css}</style>",
             // スクロール同期の計算を先に読む (preview.js が使う)
-            "<script src=\"/assets/scrollsync.js\"></script>",
-            "<script src=\"/assets/preview.js\"></script>",
+            "<script nonce=\"{nonce}\" src=\"/assets/scrollsync.js\"></script>",
+            "<script nonce=\"{nonce}\" src=\"/assets/preview.js\"></script>",
             "</head><body{body_class}><article id=\"content\" class=\"markdown-body\">{body}</article></body></html>"
         ),
+        nonce = script_nonce(),
         theme = if crate::theme::preview_dark() && !doc.export {
             "dark"
         } else {
@@ -1310,6 +1337,41 @@ fn page_html(doc: &DocState) -> String {
         font_css = font_css(&settings::get()),
         body = doc.body
     )
+}
+
+/// 殻ページのスクリプトに付ける使い捨ての印 (CSP の nonce、16 進 32 桁)。呼ぶたびに変わり、外からは当てられない。
+/// 乱数のクレートを増やさず、標準ライブラリがハッシュ表のために持っている乱数の鍵 (`RandomState`) から作る
+fn script_nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// プレビューの WebView が `url` へ移動してよいか。
+///
+/// Markdown の殻ページ (`page`) を出している間は、そのページの読み込み以外の移動を止める。リンクのクリックは
+/// preview.js が Rust へ知らせて処理するので、ページの中から移動が起きるのは、文書に書かれた
+/// `<meta http-equiv="refresh">` などだけ。行き先が文書のフォルダの HTML や SVG だと、CSP の無いページとして
+/// 開かれて、中のスクリプトが動く。`site_shown` は、サイトモードで開発サーバーのページを出しているとき
+/// (利用者自身のサイトの中の移動なので止めない)
+fn navigation_allowed(url: &str, page: &str, site_shown: bool) -> bool {
+    // クエリとフラグメントを除いて、殻ページそのものか (前方一致にはしない: `index.html.svg` のような名前の
+    // ファイルを文書のフォルダに置けば、同じ始まりの URL を作れる)
+    let bare = url.split(['?', '#']).next().unwrap_or(url);
+    site_shown || bare == page || url.starts_with("about:")
+}
+
+/// WebView に、`allowed` が false を返す移動を取り消させる (メインのフレームも、中のフレームも)
+fn guard_navigation(webview: &WebView, allowed: impl Fn(&str) -> bool + 'static) {
+    webview.on_navigating(move |event| {
+        if !allowed(&event.get_url().unwrap_or_default()) {
+            event.event.event.veto();
+        }
+    });
 }
 
 /// 設定のプレビューフォントを本文に当てる CSS。同梱の Noto Sans JP と UDEV Gothic は `/assets/` から @font-face で読む
@@ -1333,7 +1395,7 @@ fn font_css(settings: &settings::Settings) -> String {
 /// 本文のフォント指定 (@font-face 無し。書き出した HTML は見る側のフォントを使う)
 fn body_font_css(settings: &settings::Settings) -> String {
     let face = settings.preview.font_face.trim().replace(['"', '\\'], "");
-    let size = settings.preview.font_size.clamp(6, 72);
+    let size = settings.preview.font_pt();
     let mut css = String::from("body{font-family:");
     if !face.is_empty() {
         css.push_str(&format!("\"{face}\","));
@@ -1343,7 +1405,7 @@ fn body_font_css(settings: &settings::Settings) -> String {
         "\"Noto Sans JP\",sans-serif;"
     ));
     // コードの中のタブの幅 (pre / code に受け継がれる)
-    let tab = settings.preview.tab_width.clamp(1, 16);
+    let tab = settings.preview.tab_cols();
     css.push_str(&format!("font-size:{size}pt;tab-size:{tab}}}"));
     css
 }
@@ -1360,6 +1422,54 @@ mod tests {
             title: String::new(),
             export: false,
         }
+    }
+
+    /// 殻ページの CSP: スクリプトは使い捨ての印を持つものだけ。文書に書かれた HTML には付けられない
+    #[test]
+    fn the_shell_page_only_runs_scripts_that_carry_its_nonce() {
+        let mut state = doc(Path::new("C:/docs"));
+        state.body = "<script src=\"x.js\"></script><iframe src=\"a.html\"></iframe>".to_string();
+        let html = page_html(&state);
+        let nonce = html
+            .split("script-src 'nonce-")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("the policy names a nonce");
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+        // Typball のスクリプト 2 つには付いていて、文書のスクリプトには付いていない
+        assert_eq!(html.matches(&format!("nonce=\"{nonce}\"")).count(), 2);
+        assert!(html.contains("<script src=\"x.js\"></script>"));
+        // 同じホストのスクリプトをまとめて許す指定は無い (文書のフォルダの JS も同じホストから配る)
+        assert!(!html.contains("script-src 'self'"));
+        for directive in ["frame-src 'none'", "object-src 'none'", "base-uri 'none'"] {
+            assert!(html.contains(directive), "{directive}");
+        }
+        // ページを作るたびに変わる
+        assert!(!page_html(&state).contains(nonce));
+    }
+
+    #[test]
+    fn a_markdown_page_cannot_navigate_away() {
+        let page = "https://typball.wxsite/7/index.html";
+        assert!(navigation_allowed(page, page, false));
+        assert!(navigation_allowed(&format!("{page}?v=2#top"), page, false));
+        assert!(navigation_allowed("about:blank", page, false));
+        // 文書のフォルダのファイル、ほかの文書、外のサイト
+        for url in [
+            "https://typball.wxsite/7/frame.html",
+            "https://typball.wxsite/7/index.html.svg",
+            "https://typball.wxsite/8/index.html",
+            "https://example.com/",
+            "file:///C:/docs/a.html",
+        ] {
+            assert!(!navigation_allowed(url, page, false), "{url}");
+            // サイトモードで開発サーバーのページを出している間は止めない
+            assert!(navigation_allowed(url, page, true), "{url}");
+        }
+        // 文書のフォルダの HTML は、HTML としては配らない
+        assert!(mime_for(Path::new("a.html")).starts_with("text/plain"));
+        assert!(mime_for(Path::new("A.HTM")).starts_with("text/plain"));
     }
 
     #[test]

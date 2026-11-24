@@ -778,16 +778,10 @@ fn copy_permissions(_from: &Path, _to: &Path) {}
 /// 一時ファイルを `target` の場所へ移す。`target` があれば置き換える
 #[cfg(windows)]
 fn replace(temp: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    use crate::win32::wide;
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
     use windows_sys::Win32::Storage::FileSystem::{
         ReplaceFileW, REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS,
-    };
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     };
     // ReplaceFile は「元を backup の名前に変える → 一時ファイルを元の名前にする」の 2 段階で、
     // 2 段目で失敗すると (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) 元のファイルが無くなる。backup の名前を
@@ -1216,18 +1210,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn hidden_files_can_be_written_both_ways() {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
         };
         let dir = temp_dir("hidden");
         let path = dir.join("h.txt");
         fs::write(&path, b"old").unwrap();
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = crate::win32::wide(&path);
         assert_ne!(
             unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
             0

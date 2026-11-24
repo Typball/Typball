@@ -73,7 +73,10 @@ pub fn check_on_startup(win: &WindowRef) {
     if !s.update.check_on_startup {
         return;
     }
-    let interval = u64::from(s.update.interval_hours.max(1)) * 3600;
+    // 手で書いた大きな値でも、次の確認が設定画面の上限 (30 日) より先にならないようにする
+    let (min_hours, max_hours) = settings::range::UPDATE_INTERVAL_HOURS;
+    let hours = u64::from(s.update.interval_hours).clamp(min_hours as u64, max_hours as u64);
+    let interval = hours * 3600;
     if now_secs().saturating_sub(s.update.last_check) < interval {
         return;
     }
@@ -117,10 +120,7 @@ fn start_check(win: &WindowRef, silent: bool) {
 
 fn finish_check(win: &WindowRef, result: Check, silent: bool) {
     // 確認した時刻は失敗でも記録する (つながらない環境で起動のたびに待たせない)
-    let mut s = settings::get();
-    s.update.last_check = now_secs();
-    settings::set(s.clone());
-    let _ = s.save();
+    let s = settings::update(|s| s.update.last_check = now_secs());
 
     let frame = win.borrow().frame;
     if !silent {
@@ -168,10 +168,7 @@ fn offer(win: &WindowRef, release: Release) {
         Choice::Install if can_install => install(win, release, kind),
         Choice::Install => crate::webpreview::open_external(&release.url),
         Choice::Skip => {
-            let mut s = settings::get();
-            s.update.skipped_version = release.id();
-            settings::set(s.clone());
-            let _ = s.save();
+            settings::update(|s| s.update.skipped_version = release.id());
         }
         Choice::Later => {}
     }
@@ -450,15 +447,9 @@ fn on_downloaded(win: &WindowRef, dl: &Download, result: Result<(), String>) {
 }
 
 fn info(frame: &Frame, message: &str) {
-    MessageDialog::builder(frame, message, &tr("update.title"))
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconInformation)
-        .build()
-        .show_modal();
+    crate::dialogs::info_titled(frame, message, &tr("update.title"));
 }
 
 fn error(frame: &Frame, message: &str) {
-    MessageDialog::builder(frame, message, &tr("update.title"))
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
-        .build()
-        .show_modal();
+    crate::dialogs::error_titled(frame, message, &tr("update.title"));
 }

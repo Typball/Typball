@@ -119,10 +119,7 @@ const OLD_DIR_NAME: &str = "backup";
 
 /// スナップショット全体のフォルダ (設定ファイルと同じ場所の `Backup`)
 pub fn root_dir() -> PathBuf {
-    let parent = settings::path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let parent = settings::dir();
     // 前の版が作った `backup` があれば、最初に 1 回だけ名前を変える
     static RENAMED: std::sync::Once = std::sync::Once::new();
     RENAMED.call_once(|| rename_old_dir(&parent));

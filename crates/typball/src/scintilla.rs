@@ -109,6 +109,20 @@ pub fn convert_eols(stc: &StyledTextCtrl, eol: crate::fileio::LineEnding) {
     send(stc, SCI_CONVERTEOLS, mode, 0);
 }
 
+/// バイト数・行の番号 (usize) を、wxStyledTextCtrl のメソッドに渡す位置・行・長さ (C++ の `int`) にする。
+///
+/// エディタに入るテキストは `document::MAX_TEXT_BYTES` (= `i32::MAX`) までなので、文書の中の値なら必ず収まる。
+/// 収まらない値は上限に丸める (`as i32` だと負に回り込んで、別の場所を指す)
+pub fn pos(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+/// wxStyledTextCtrl から受け取った位置・行・長さを、文字列の添字 (usize) にする。
+/// 無効を表す負の値 (-1) は 0 にする
+pub fn offset(value: i32) -> usize {
+    usize::try_from(value).unwrap_or(0)
+}
+
 /// Scintilla メッセージを送る。エディタが破棄済みなら 0。
 pub fn send(stc: &StyledTextCtrl, msg: i32, wp: usize, lp: isize) -> isize {
     let ptr = stc.handle_ptr();
@@ -339,4 +353,23 @@ pub fn begin_undo_action(stc: &StyledTextCtrl) {
 
 pub fn end_undo_action(stc: &StyledTextCtrl) {
     send(stc, SCI_ENDUNDOACTION, 0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_saturate_instead_of_wrapping() {
+        assert_eq!(pos(0), 0);
+        assert_eq!(pos(65_575), 65_575);
+        assert_eq!(pos(i32::MAX as usize), i32::MAX);
+        // `as i32` なら負 (-2147483648) になる値
+        assert_eq!(pos(i32::MAX as usize + 1), i32::MAX);
+        assert_eq!(pos(usize::MAX), i32::MAX);
+        assert_eq!(offset(12), 12);
+        // 無効な位置 (-1) は 0
+        assert_eq!(offset(-1), 0);
+        assert_eq!(offset(i32::MIN), 0);
+    }
 }

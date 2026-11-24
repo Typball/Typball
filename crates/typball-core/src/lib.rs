@@ -491,7 +491,9 @@ fn rasterize_page(page: &typst_layout::Page, pixels_per_pt: f32) -> PageImage {
         ..Default::default()
     };
     let pixmap = typst_render::render(page, &opts);
-    let mut rgba = pixmap.data().to_vec();
+    let (width, height) = (pixmap.width(), pixmap.height());
+    // 画素のバッファはそのままもらう (写しを作らない: 1 ページで数十 MB になる)
+    let mut rgba = pixmap.take();
     // premultiplied -> straight alpha
     for px in rgba.chunks_exact_mut(4) {
         let a = px[3] as u32;
@@ -502,8 +504,8 @@ fn rasterize_page(page: &typst_layout::Page, pixels_per_pt: f32) -> PageImage {
         }
     }
     PageImage {
-        width: pixmap.width(),
-        height: pixmap.height(),
+        width,
+        height,
         rgba,
     }
 }
@@ -530,25 +532,6 @@ pub fn compile(source: &str, path: Option<&Path>, pixels_per_pt: f32) -> Compile
 pub fn check(source: &str, path: Option<&Path>) -> (bool, Vec<String>) {
     let (doc, diagnostics) = compile_document(source, path);
     (doc.is_some(), diagnostics)
-}
-
-/// PDF にエクスポートする。
-pub fn export_pdf(source: &str, path: Option<&Path>) -> Result<Vec<u8>, String> {
-    let world = engine().session(source, path);
-    let doc = typst::compile::<PagedDocument>(&world)
-        .output
-        .map_err(|errs| {
-            errs.iter()
-                .map(|d| format_diag(&world, d, "error"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-    typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).map_err(|errs| {
-        errs.iter()
-            .map(|d| format_diag(&world, d, "error"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -636,11 +619,6 @@ pub fn compile_doc(source: &str, path: Option<&Path>) -> (Option<Document>, Vec<
     compile_document(source, path)
 }
 
-/// 1 pt あたりのピクセル数 (dpi / 72)
-pub fn ppp_for_dpi(dpi: f32) -> f32 {
-    dpi / 72.0
-}
-
 impl Document {
     pub fn page_count(&self) -> usize {
         self.doc.pages().len()
@@ -721,7 +699,25 @@ impl Document {
             .collect()
     }
 
-    /// 全ページを縦に並べた 1 枚の PNG (ページ間に `gap_pt` のすき間、すき間は白)
+    /// [`Document::png_merged`] が作る画像のおよその大きさ (幅, 高さ。px)。
+    ///
+    /// 1 枚にまとめる画像は「ページ数 × 解像度の 2 乗」で大きくなり、描く間は画素あたり 12 バイトほど使う
+    /// (各ページの画像 + まとめた画像 + PNG にするときの写し)。確保できないとプロセスごと落ちるので、
+    /// 呼ぶ側は作る前にこの大きさを確かめること
+    pub fn merged_size_px(&self, dpi: f32, gap_pt: f64) -> (u64, u64) {
+        let ppp = f64::from(effective_ppp(dpi));
+        let px = |pt: f64| (pt * ppp).round().max(1.0) as u64;
+        let sizes = self.page_sizes_pt();
+        let width = sizes.iter().map(|(w, _)| px(*w)).max().unwrap_or(1);
+        let gaps = px(gap_pt.max(0.0)).saturating_mul(sizes.len().saturating_sub(1) as u64);
+        let height = sizes
+            .iter()
+            .fold(gaps, |sum, (_, h)| sum.saturating_add(px(*h)));
+        (width, height.max(1))
+    }
+
+    /// 全ページを縦に並べた 1 枚の PNG (ページ間に `gap_pt` のすき間、すき間は白)。
+    /// 大きさの見積もりは [`Document::merged_size_px`]
     pub fn png_merged(&self, dpi: f32, gap_pt: f64) -> Result<Vec<u8>, String> {
         typst_render::render_merged(
             &self.doc,
@@ -753,9 +749,14 @@ impl Document {
     }
 }
 
+/// 書き出しに使う 1 pt あたりのピクセル数 (dpi は 10〜2400 に丸める)
+fn effective_ppp(dpi: f32) -> f32 {
+    dpi.clamp(10.0, 2400.0) / 72.0
+}
+
 fn render_options(dpi: f32) -> typst_render::RenderOptions {
     typst_render::RenderOptions {
-        pixel_per_pt: typst::utils::Scalar::new(ppp_for_dpi(dpi.clamp(10.0, 2400.0)) as f64),
+        pixel_per_pt: typst::utils::Scalar::new(f64::from(effective_ppp(dpi))),
         ..Default::default()
     }
 }
@@ -793,63 +794,6 @@ fn diag_location(world: &Session, span: DiagSpan) -> Option<String> {
         .count()
         + 1;
     Some(format!("{name}:{line}:{col}: "))
-}
-
-/// 幅 `max_width_px` に収まるように解像度を自動調整してコンパイルする。
-/// コンパイルは 1 回だけで、ページ幅 (pt) から解像度を決めてからラスタライズする
-pub fn compile_fit(
-    source: &str,
-    path: Option<&Path>,
-    max_width_px: u32,
-    max_ppp: f32,
-) -> CompileOutput {
-    let (doc, diagnostics) = compile_document(source, path);
-    let Some(doc) = doc else {
-        return CompileOutput {
-            pages: Vec::new(),
-            diagnostics,
-            ok: false,
-        };
-    };
-    let widest_pt = doc
-        .doc
-        .pages()
-        .iter()
-        .map(|p| (p.frame.width() + p.bleed.left + p.bleed.right).to_pt())
-        .fold(0.0_f64, f64::max);
-    let mut ppp = max_ppp as f64;
-    if max_width_px > 0 && widest_pt * ppp > max_width_px as f64 {
-        ppp = max_width_px as f64 / widest_pt;
-    }
-    CompileOutput {
-        pages: doc.rasterize(ppp.max(0.2) as f32),
-        diagnostics,
-        ok: true,
-    }
-}
-
-/// 複数ページを縦に 1 枚の画像へ結合する (ページ間に `gap` px の隙間、背景は灰色)。
-pub fn merge_pages(pages: &[PageImage], gap: u32) -> PageImage {
-    let width = pages.iter().map(|p| p.width).max().unwrap_or(1).max(1);
-    let height = pages.iter().map(|p| p.height + gap).sum::<u32>().max(1);
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for px in rgba.chunks_exact_mut(4) {
-        px.copy_from_slice(&[230, 230, 230, 255]);
-    }
-    let mut y0 = 0u32;
-    for p in pages {
-        for y in 0..p.height {
-            let src = &p.rgba[(y * p.width * 4) as usize..((y + 1) * p.width * 4) as usize];
-            let dst_start = (((y0 + y) * width) * 4) as usize;
-            rgba[dst_start..dst_start + src.len()].copy_from_slice(src);
-        }
-        y0 += p.height + gap;
-    }
-    PageImage {
-        width,
-        height,
-        rgba,
-    }
 }
 
 #[cfg(test)]
@@ -890,6 +834,30 @@ mod tests {
             "フォントが見つからない警告が出た: {:?}",
             out.diagnostics
         );
+    }
+
+    /// 書き出す前の大きさの見積もりが、実際にできる PNG の大きさと合う
+    #[test]
+    fn merged_size_estimate_matches_the_rendered_png() {
+        let source = "#set page(width: 100pt, height: 60pt, margin: 5pt)\na\n#pagebreak()\n\
+                      #set page(width: 140pt, height: 30pt)\nb\n#pagebreak()\nc";
+        let (doc, diagnostics) = compile_doc(source, None);
+        let doc = doc.unwrap_or_else(|| panic!("{diagnostics:?}"));
+        assert_eq!(doc.page_count(), 3);
+        for dpi in [72.0, 96.0, 150.0] {
+            let png = doc.png_merged(dpi, 10.0).unwrap();
+            // PNG の IHDR: 署名 8 バイト + 長さ 4 + "IHDR" 4 の後に幅と高さ (ビッグエンディアン)
+            let field =
+                |at: usize| u64::from(u32::from_be_bytes(png[at..at + 4].try_into().unwrap()));
+            let (width, height) = doc.merged_size_px(dpi, 10.0);
+            // 丸めのぶん (ページとすき間ごとに 1 px まで) の差は許す
+            assert_eq!(width, field(16), "{dpi} dpi");
+            assert!(
+                height.abs_diff(field(20)) <= 5,
+                "{dpi} dpi: {height} vs {}",
+                field(20)
+            );
+        }
     }
 
     /// 試験用のフォルダ (終わったら消す)

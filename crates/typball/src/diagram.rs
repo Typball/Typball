@@ -30,7 +30,7 @@ use wxdragon::widgets::webview::{WebView, WebViewHandlerResponse};
 use crate::editmenu::EditItem;
 use crate::editor::hash_of;
 use crate::i18n::tr;
-use crate::webpreview::{self, run_script_async};
+use crate::webpreview::{self, js_string, run_script_async};
 
 const HTML: &str = include_str!("../assets/diagram/diagram.html");
 const CSS: &str = include_str!("../assets/diagram/diagram.css");
@@ -254,8 +254,7 @@ impl DiagramEditor {
         if !self.ready.get() {
             return;
         }
-        let text =
-            serde_json::to_string(self.text.borrow().as_str()).unwrap_or_else(|_| "\"\"".into());
+        let text = js_string(self.text.borrow().as_str());
         run_script_async(
             &wv,
             &format!(
@@ -334,7 +333,7 @@ impl DiagramEditor {
         if xml.is_empty() {
             return;
         }
-        let xml = serde_json::to_string(&xml).unwrap_or_else(|_| "\"\"".into());
+        let xml = js_string(&xml);
         run_script_async(
             &wv,
             &format!("window.typballDiagram && typballDiagram.command(\"paste\",{xml});"),

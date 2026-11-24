@@ -21,7 +21,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -246,11 +245,9 @@ impl Cache {
     const KEEP: usize = 64;
 
     fn lex(&mut self, syntax: &'static SyntaxReference, code: &str) -> Lexed {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        code.hash(&mut hasher);
         let key = (
             syntax as *const SyntaxReference as usize,
-            hasher.finish(),
+            crate::editor::hash_of(code),
             code.len(),
         );
         let pass = self.pass;

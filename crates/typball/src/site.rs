@@ -512,7 +512,7 @@ fn file_contains(path: &Path, needle: &str) -> bool {
 }
 
 /// `..` や絶対パス、ドライブ文字を含まない相対パスか
-fn is_plain_relative(path: &Path) -> bool {
+pub fn is_plain_relative(path: &Path) -> bool {
     path.components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
@@ -968,8 +968,9 @@ fn http_status(port: u16, path: &str) -> Option<u16> {
         let mut head = [0u8; 12];
         stream.read_exact(&mut head).ok()?;
         let head = std::str::from_utf8(&head).ok()?;
+        // 文字の途中で切らないよう get で取る (HTTP でないサーバーは何を返すか分からない)
         head.starts_with("HTTP/")
-            .then(|| head[9..12].parse().ok())
+            .then(|| head.get(9..12)?.parse().ok())
             .flatten()
     })
 }
@@ -1035,11 +1036,18 @@ fn collect_output(
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 1024];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 {
+        let mut carry = Vec::new();
+        loop {
+            let n = pipe.read(&mut buf).unwrap_or(0);
+            let text = if n == 0 {
+                // 出力の終わり: 途中で切れたままの端数もそのまま出す
+                strip_ansi(&String::from_utf8_lossy(&std::mem::take(&mut carry)))
+            } else {
+                decode_chunk(&mut carry, &buf[..n])
+            };
+            if n == 0 && text.is_empty() {
                 break;
             }
-            let text = strip_ansi(&String::from_utf8_lossy(&buf[..n]));
             if let Some(head) = &head {
                 if let Ok(mut s) = head.lock() {
                     if s.len() < 8192 {
@@ -1059,8 +1067,55 @@ fn collect_output(
                     s.drain(..cut);
                 }
             }
+            if n == 0 {
+                break;
+            }
         }
     });
+}
+
+/// パイプから読んだ 1 回ぶん (`chunk`) を、エスケープ列を除いた文字列にする。
+///
+/// 読みの切れ目は文字の境界とは限らない: 日本語のファイル名や色のエスケープ列が 2 回の読みにまたがると、
+/// 1 回ずつ文字列にしたのでは置き換え文字 (U+FFFD) やエスケープ列の残り (`[0m`) が出る。切れ目にかかった
+/// 端数は `carry` に残し、次の回の先頭につなぐ
+fn decode_chunk(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
+    /// これより長い「終わっていないエスケープ列」は、エスケープ列ではないとみなして待たない
+    const MAX_ESCAPE: usize = 32;
+    carry.extend_from_slice(chunk);
+    let mut end = carry.len() - incomplete_utf8_tail(carry);
+    if let Some(esc) = carry[..end].iter().rposition(|b| *b == 0x1b) {
+        let sequence = &carry[esc..end];
+        let complete = match sequence.get(1) {
+            None => false,
+            // `ESC [ 引数 最後の 1 文字 (@ から ~)`。strip_ansi と同じ見方
+            Some(b'[') => sequence[2..].iter().any(|b| (b'@'..=b'~').contains(b)),
+            Some(_) => true,
+        };
+        if !complete && sequence.len() <= MAX_ESCAPE {
+            end = esc;
+        }
+    }
+    let text = strip_ansi(&String::from_utf8_lossy(&carry[..end]));
+    carry.drain(..end);
+    text
+}
+
+/// 末尾にある「続きのバイトがまだ来ていない UTF-8 の文字」のバイト数 (0〜3)
+fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        let needed = match byte {
+            // 続きのバイト: 先頭のバイトはもっと前
+            0x80..=0xBF => continue,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if needed > back { back } else { 0 };
+    }
+    0
 }
 
 /// コマンドのプログラム名を、実行するファイルのパスにする。見つからなければ None (名前のまま `Command` に任せる)。
@@ -1452,6 +1507,39 @@ mod tests {
         );
         let long = format!("error {}", "x".repeat(400));
         assert_eq!(error_summary(&long, "").chars().count(), 243);
+    }
+
+    /// 出力をどこで切って読んでも、まとめて読んだときと同じ文字列になる
+    #[test]
+    fn output_split_inside_a_character_or_an_escape_is_put_back_together() {
+        let output = "\u{1b}[31mエラー:\u{1b}[0m 記事/日本語.md を読めません 🙂\n";
+        let whole = strip_ansi(output);
+        let bytes = output.as_bytes();
+        for size in 1..=bytes.len() {
+            let mut carry = Vec::new();
+            let mut text = String::new();
+            for chunk in bytes.chunks(size) {
+                text.push_str(&decode_chunk(&mut carry, chunk));
+            }
+            assert!(carry.is_empty(), "size {size}: {carry:?}");
+            assert_eq!(text, whole, "size {size}");
+        }
+        // 終わらないエスケープ列 (ESC の後に終わりの文字が来ない) をいつまでも待たない
+        let mut carry = Vec::new();
+        let stuck = format!("\u{1b}[{}", "1;".repeat(40));
+        decode_chunk(&mut carry, stuck.as_bytes());
+        assert!(carry.is_empty());
+        // 壊れたバイト列は置き換え文字になるだけで、溜まり続けない
+        let mut carry = Vec::new();
+        assert_eq!(
+            decode_chunk(&mut carry, &[0xFF, 0x80, b'a']),
+            "\u{FFFD}\u{FFFD}a"
+        );
+        assert!(carry.is_empty());
+        assert_eq!(incomplete_utf8_tail("あ".as_bytes()), 0);
+        assert_eq!(incomplete_utf8_tail(&"あ".as_bytes()[..2]), 2);
+        assert_eq!(incomplete_utf8_tail(&"🙂".as_bytes()[..3]), 3);
+        assert_eq!(incomplete_utf8_tail(b""), 0);
     }
 
     #[test]

@@ -393,6 +393,16 @@ pub fn parse_rfc3339(s: &str) -> Option<u64> {
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
     let mut t = time.split(':').map(|p| p.parse::<i64>());
     let (h, mi, sec) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    // 外から来た文字列なので、暦としてあり得る範囲だけ受ける (けた外れの年は下の掛け算があふれる)
+    let plausible = (1970..=9999).contains(&y)
+        && (1..=12).contains(&m)
+        && (1..=31).contains(&day)
+        && (0..24).contains(&h)
+        && (0..60).contains(&mi)
+        && (0..=60).contains(&sec);
+    if !plausible {
+        return None;
+    }
     let secs = days_from_civil(y, m, day) * 86400 + h * 3600 + mi * 60 + sec;
     u64::try_from(secs).ok()
 }
@@ -656,20 +666,28 @@ fn extract_exe(zip_path: &Path) -> Result<PathBuf, String> {
 }
 
 /// setup.exe を「自分が終わってから」サイレント実行し、終わったら Typball を起動し直すバッチを cmd で走らせる。
-/// Inno Setup は更新中にショートカットや「アプリと機能」の表示も合わせて直す
+/// Inno Setup は更新中にショートカットや「アプリと機能」の表示も合わせて直す。
+///
+/// パス (setup.exe・Typball.exe・開き直すファイル) はバッチに書かず、環境変数で渡す ([`installer_env`])。
+/// cmd.exe はバッチを OEM コードページ (日本語の Windows は CP932) で読むので、UTF-8 で書いた日本語のパスは
+/// 別の文字として読まれて「見つからない」になる (2026-11-24 に実験で確認)。ダウンロード先は `%TEMP%` の下で
+/// ユーザー名を含むので、ユーザー名が日本語だと setup.exe を実行できなかった。環境変数は UTF-16 のまま渡り、
+/// 展開は 1 回だけなので、パスの中の `%` もそのまま通る
 #[cfg(windows)]
 fn run_installer(setup: &Path, reopen: &[PathBuf]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let script = installer_script(setup, &exe, std::process::id(), reopen);
+    let reopen = fit_command_line(&exe, reopen);
+    let script = installer_script(std::process::id(), reopen.len());
     let script_path = download_dir().join("update.cmd");
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
     Command::new("cmd")
         .arg("/d")
         .arg("/c")
         .arg(&script_path)
+        .envs(installer_env(setup, &exe, reopen))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
@@ -681,13 +699,65 @@ fn run_installer(_setup: &Path, _reopen: &[PathBuf]) -> Result<(), String> {
     Err("installer packages are only used on Windows".to_string())
 }
 
+/// 更新バッチに渡す環境変数の名前: setup.exe、Typball.exe、開き直すファイル (番号付き)
+const ENV_SETUP: &str = "TYPBALL_UPDATE_SETUP";
+const ENV_EXE: &str = "TYPBALL_UPDATE_EXE";
+
+fn env_open(index: usize) -> String {
+    format!("TYPBALL_UPDATE_OPEN_{index}")
+}
+
+/// 更新バッチに渡す環境変数 ([`installer_script`] が `%名前%` で使う)
+#[cfg_attr(not(windows), allow(dead_code))]
+fn installer_env(
+    setup: &Path,
+    exe: &Path,
+    reopen: &[PathBuf],
+) -> Vec<(String, std::ffi::OsString)> {
+    let mut env = vec![
+        (ENV_SETUP.to_string(), setup.as_os_str().to_os_string()),
+        (ENV_EXE.to_string(), exe.as_os_str().to_os_string()),
+    ];
+    env.extend(
+        reopen
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (env_open(i), path.as_os_str().to_os_string())),
+    );
+    env
+}
+
+/// 開き直すファイルのうち、cmd の 1 行の長さの上限 (8191 文字) に収まるぶん。超えると `start` の行が丸ごと
+/// 失敗して Typball が起動し直されないので、入り切らないファイルは開き直すのをあきらめる
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fit_command_line<'a>(exe: &Path, reopen: &'a [PathBuf]) -> &'a [PathBuf] {
+    /// 上限より少なめにする (`start "" ` と引用符のぶんの余裕)
+    const LIMIT: usize = 7000;
+    let mut used = exe.as_os_str().len();
+    let mut count = 0;
+    for path in reopen {
+        // 引用符 2 つと区切りの空白
+        used += path.as_os_str().len() + 3;
+        if used > LIMIT {
+            break;
+        }
+        count += 1;
+    }
+    &reopen[..count]
+}
+
 /// インストーラー版の更新バッチ: プロセス `pid` (自分) が終わるのを待ち (最長 60 秒)、setup.exe を
-/// サイレント実行し、終わったら `exe` を `reopen` のファイル付きで起動して自分 (バッチ) を消す。
-/// ping は sleep の代わり (コンソールが無いと timeout が使えない)
-fn installer_script(setup: &Path, exe: &Path, pid: u32, reopen: &[PathBuf]) -> String {
-    let args: String = reopen
-        .iter()
-        .map(|p| format!(" \"{}\"", p.display()))
+/// サイレント実行し、終わったら Typball を、開き直すファイル `reopen` 個を付けて起動して自分 (バッチ) を消す。
+/// ping は sleep の代わり (コンソールが無いと timeout が使えない)。tasklist・find・ping は System32 のものを
+/// フルパスで呼ぶ: PATH の先頭に Git や MSYS の `find` があると、そちらが動いて待たずに進んでしまう。
+///
+/// 中身は ASCII だけにする: パスは環境変数 ([`installer_env`]) を `%名前%` で参照する
+#[cfg_attr(not(windows), allow(dead_code))]
+fn installer_script(pid: u32, reopen: usize) -> String {
+    /// Windows のコマンドのあるフォルダ (バッチの中で展開される)
+    const SYS: &str = r"%SystemRoot%\System32";
+    let args: String = (0..reopen)
+        .map(|i| format!(" \"%{}%\"", env_open(i)))
         .collect();
     format!(
         "@echo off\r\n\
@@ -695,13 +765,12 @@ fn installer_script(setup: &Path, exe: &Path, pid: u32, reopen: &[PathBuf]) -> S
          :wait\r\n\
          set /a n+=1\r\n\
          if %n% gtr 60 goto run\r\n\
-         tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n\
+         \"{SYS}\\tasklist.exe\" /FI \"PID eq {pid}\" 2>nul | \"{SYS}\\find.exe\" \"{pid}\" >nul \
+         && (\"{SYS}\\ping.exe\" -n 2 127.0.0.1 >nul & goto wait)\r\n\
          :run\r\n\
-         \"{setup}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n\
-         start \"\" \"{exe}\"{args}\r\n\
-         del \"%~f0\"\r\n",
-        setup = setup.display(),
-        exe = exe.display(),
+         \"%{ENV_SETUP}%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n\
+         start \"\" \"%{ENV_EXE}%\"{args}\r\n\
+         del \"%~f0\"\r\n"
     )
 }
 
@@ -878,6 +947,13 @@ mod tests {
         assert_eq!(format_utc(951782400), "2000-02-29 00:00");
         assert_eq!(parse_rfc3339("2000-02-29T00:00:00Z"), Some(951782400));
         assert!(parse_rfc3339("yesterday").is_none());
+        // 暦としてあり得ない値は読まない (けた外れの年は、秒への掛け算が i64 をあふれる)
+        assert!(parse_rfc3339("2026-13-45T00:00:00Z").is_none());
+        assert!(parse_rfc3339("2026-11-10T24:00:00Z").is_none());
+        assert!(parse_rfc3339("999999999999999999-01-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339("-999999999999999999-01-01T00:00:00Z").is_none());
+        // どんな秒数でも止まらない (本文の build-time は任意の数が来うる)
+        assert!(!format_utc(u64::MAX).is_empty());
     }
 
     #[test]
@@ -909,19 +985,67 @@ mod tests {
 
     #[test]
     fn installer_script_waits_then_runs_setup_and_restarts() {
-        let script = installer_script(
-            Path::new("C:\\tmp\\typball-1.0.0-windows-x86_64-setup.exe"),
-            Path::new("C:\\Apps\\Typball\\Typball.exe"),
-            4242,
-            &[PathBuf::from("C:\\docs\\a b.md")],
-        );
-        assert!(script.contains("tasklist /FI \"PID eq 4242\""));
+        let script = installer_script(4242, 2);
+        assert!(script.contains(concat!(
+            r#""%SystemRoot%\System32\tasklist.exe" /FI "PID eq 4242" 2>nul | "#,
+            r#""%SystemRoot%\System32\find.exe" "4242" >nul && "#,
+            r#"("%SystemRoot%\System32\ping.exe" -n 2 127.0.0.1 >nul & goto wait)"#,
+            "\r\n"
+        )));
         assert!(script.contains(
-            "\"C:\\tmp\\typball-1.0.0-windows-x86_64-setup.exe\" /VERYSILENT /SUPPRESSMSGBOXES"
+            "\"%TYPBALL_UPDATE_SETUP%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n"
         ));
-        assert!(script
-            .contains("start \"\" \"C:\\Apps\\Typball\\Typball.exe\" \"C:\\docs\\a b.md\"\r\n"));
+        assert!(script.contains(
+            "start \"\" \"%TYPBALL_UPDATE_EXE%\" \"%TYPBALL_UPDATE_OPEN_0%\" \"%TYPBALL_UPDATE_OPEN_1%\"\r\n"
+        ));
         assert!(script.ends_with("del \"%~f0\"\r\n"));
+        // 開き直すファイルが無ければ、Typball だけを起動する
+        assert!(installer_script(1, 0).contains("start \"\" \"%TYPBALL_UPDATE_EXE%\"\r\n"));
+    }
+
+    /// バッチにパスは書かない (cmd は UTF-8 のバッチの日本語を読み違える)。パスは環境変数でそのまま渡す
+    #[test]
+    fn installer_paths_travel_in_the_environment_not_in_the_script() {
+        let setup =
+            Path::new("C:\\Users\\山田 太郎\\AppData\\Local\\Temp\\Typball-update\\setup.exe");
+        let exe = Path::new("C:\\Users\\山田 太郎\\AppData\\Local\\Programs\\Typball\\Typball.exe");
+        let reopen = [
+            PathBuf::from("D:\\文書\\売上 100%.md"),
+            PathBuf::from("D:\\docs\\a b.md"),
+        ];
+        let script = installer_script(4242, reopen.len());
+        assert!(script.is_ascii(), "{script}");
+        let env = installer_env(setup, exe, &reopen);
+        let value = |name: &str| {
+            env.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        assert_eq!(value("TYPBALL_UPDATE_SETUP").as_deref(), Some(setup));
+        assert_eq!(value("TYPBALL_UPDATE_EXE").as_deref(), Some(exe));
+        assert_eq!(value("TYPBALL_UPDATE_OPEN_0"), Some(reopen[0].clone()));
+        assert_eq!(value("TYPBALL_UPDATE_OPEN_1"), Some(reopen[1].clone()));
+        assert_eq!(env.len(), 4);
+        // バッチが使う名前は、渡す名前と同じ
+        for (name, _) in &env {
+            assert!(script.contains(&format!("\"%{name}%\"")), "{name}");
+        }
+    }
+
+    /// 開き直すファイルが多すぎるときは、cmd の 1 行に収まるぶんだけにする (順は保つ)
+    #[test]
+    fn reopened_files_are_limited_to_what_fits_on_a_command_line() {
+        let exe = Path::new("C:\\Apps\\Typball\\Typball.exe");
+        let few = [PathBuf::from("C:\\a.md"), PathBuf::from("C:\\b.md")];
+        assert_eq!(fit_command_line(exe, &few), &few[..]);
+        let many: Vec<PathBuf> = (0..500)
+            .map(|i| PathBuf::from(format!("C:\\docs\\{}\\{i}.md", "x".repeat(90))))
+            .collect();
+        let kept = fit_command_line(exe, &many);
+        assert!(!kept.is_empty() && kept.len() < many.len());
+        assert_eq!(kept, &many[..kept.len()]);
+        let line: usize = kept.iter().map(|p| p.as_os_str().len() + 3).sum();
+        assert!(line + exe.as_os_str().len() <= 7000);
     }
 
     #[test]

@@ -24,10 +24,11 @@ use std::rc::Rc;
 use wxdragon::prelude::*;
 
 use crate::i18n::tr;
+use crate::win32::{
+    wide, DefSubclassProc, Hwnd, RemoveWindowSubclass, SetWindowSubclass, WM_NCDESTROY,
+};
 
-type Hwnd = *mut c_void;
 type Hresult = i32;
-type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,7 +109,6 @@ const DROPIMAGE_COPY: i32 = 1;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 /// GMEM_MOVEABLE | GMEM_ZEROINIT
 const GHND: u32 = 0x0042;
-const WM_NCDESTROY: u32 = 0x0082;
 const SUBCLASS_ID: usize = 0x7479_7064; // "typd"
 
 #[link(name = "ole32")]
@@ -142,13 +142,6 @@ extern "system" {
     fn GlobalLock(handle: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(handle: *mut c_void) -> i32;
     fn GlobalFree(handle: *mut c_void) -> *mut c_void;
-}
-
-#[link(name = "comctl32")]
-extern "system" {
-    fn SetWindowSubclass(hwnd: Hwnd, pfn: SubclassProc, id: usize, ref_data: usize) -> i32;
-    fn RemoveWindowSubclass(hwnd: Hwnd, pfn: SubclassProc, id: usize) -> i32;
-    fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
 // ---------------------------------------------------------------------------
@@ -509,10 +502,6 @@ unsafe fn read_files(data: *mut c_void) -> Vec<String> {
     }
     ReleaseStgMedium(&mut medium);
     files
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// "DropDescription" クリップボード形式の番号 (初回に登録する)

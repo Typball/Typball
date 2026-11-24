@@ -286,7 +286,7 @@ pub fn paint(
         thin,
         head: (cell * 3 / 8).max(2),
     };
-    let tab_px = (widths.of(stc, ' ').max(1)) * e.tab_width.clamp(1, 16);
+    let tab_px = (widths.of(stc, ' ').max(1)) * e.tab_cols();
     let colours = crate::editor::colors();
     let rgb = crate::editor::rgb;
     let base = settings.files.line_ending();
@@ -396,11 +396,11 @@ pub fn paint(
                 _ => {
                     let last_mark = seg.rfind([' ', '\t', '\u{3000}']).unwrap_or(0);
                     let len = seg[last_mark..].chars().next().map_or(1, char::len_utf8);
-                    let pos = seg_start + (last_mark + len) as i32;
+                    let pos = seg_start + scintilla::pos(last_mark + len);
                     if pos >= seg_end && !last {
                         // 段の終わりの位置は次の段の先頭として返るので、最後の記号の頭で確かめる
                         let width = marks.last().map_or(0, |mark| mark.width);
-                        scintilla::point_x_from_position(stc, seg_start + last_mark as i32)
+                        scintilla::point_x_from_position(stc, seg_start + scintilla::pos(last_mark))
                             == x0 + after_last - width
                     } else {
                         scintilla::point_x_from_position(stc, pos) == x0 + after_last

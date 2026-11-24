@@ -11,12 +11,13 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use wxdragon::id::{ID_CANCEL, ID_OK, ID_YES};
+use wxdragon::id::{ID_CANCEL, ID_OK};
 use wxdragon::prelude::*;
 use wxdragon::widgets::treelistctrl::{
     CheckboxState, TreeListCtrl, TreeListCtrlStyle, TreeListItem,
 };
 
+use crate::dialogs::error;
 use crate::document::untitled_title;
 use crate::filetype::FileType;
 use crate::i18n::{tr, tr_args};
@@ -414,14 +415,10 @@ impl Ui {
         else {
             return;
         };
-        let confirm = MessageDialog::builder(
+        if !crate::dialogs::confirm(
             &self.dialog,
             &tr_args("session.delete_confirm", &[("name", &label)]),
-            "Typball",
-        )
-        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
-        .build();
-        if confirm.show_modal() != ID_YES {
+        ) {
             return;
         }
         if let Err(e) = session::delete(&entry) {
@@ -589,14 +586,10 @@ pub fn save_as(parent: &dyn WxWidget, session: &Session, default: &str) -> Optio
             continue;
         };
         if path.exists() {
-            let overwrite = MessageDialog::builder(
+            if !crate::dialogs::confirm(
                 parent,
                 &tr_args("session.save_overwrite", &[("name", &name)]),
-                "Typball",
-            )
-            .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
-            .build();
-            if overwrite.show_modal() != ID_YES {
+            ) {
                 continue;
             }
         }
@@ -611,11 +604,4 @@ pub fn save_as(parent: &dyn WxWidget, session: &Session, default: &str) -> Optio
             }
         };
     }
-}
-
-fn error(parent: &dyn WxWidget, message: &str) {
-    MessageDialog::builder(parent, message, "Typball")
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
-        .build()
-        .show_modal();
 }
