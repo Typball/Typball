@@ -85,6 +85,7 @@ mod tabs;
 mod textctrl;
 mod theme;
 mod toolbar;
+mod typstyle;
 mod update;
 mod update_dialog;
 mod viewer;

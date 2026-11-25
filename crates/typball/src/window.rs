@@ -515,6 +515,7 @@ fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> Wi
             if let Some(win) = weak.upgrade() {
                 fileio::debug_log(|| format!("tick {}", ticks.get() + 1));
                 check_external_changes(&win);
+                flush_tab_changes(&win);
                 let n = ticks.get() + 1;
                 ticks.set(n);
                 if n % BACKUP_EVERY_TICKS == 0 {
@@ -2219,6 +2220,19 @@ fn poll_pending_saves(win: &WindowRef, frame: &Frame, tabs: &[Tab]) {
             }
             Err(e) => save_error(frame, &pending.target.path.display().to_string(), &e),
         }
+    }
+}
+
+/// エディタの変更の後始末 (色分けなど) がまだなら、する。ふつうはエディタを描く直前に済むが、エディタが
+/// 描かれない (隠れている) 間に変わった文書はここで拾う
+fn flush_tab_changes(win: &WindowRef) {
+    let Ok(w) = win.try_borrow() else {
+        return;
+    };
+    let tabs = w.tabs.clone();
+    drop(w);
+    for tab in tabs {
+        tab.flush_changes();
     }
 }
 

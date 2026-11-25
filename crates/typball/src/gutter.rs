@@ -5,6 +5,9 @@
 //! 文書位置の座標) ので、折り返し行やズーム (Ctrl+ホイール) にも追従する。
 //! 再描画はエディタの UpdateUI イベント (キャレット移動・スクロール・変更) で行う。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use wxdragon::prelude::*;
 
 use crate::editor::{self, rgb, LineChange};
@@ -36,6 +39,54 @@ pub struct Ruler {
     panel: Panel,
     container: Panel,
     stc: StyledTextCtrl,
+    /// 最後に描き直させたときの見た目 (同じなら描き直さない)
+    shown: Rc<RefCell<Option<RulerLook>>>,
+}
+
+/// ルーラーの見た目を決めるもの全部。エディタを縦にスクロールしただけでは変わらない
+#[derive(Clone, PartialEq)]
+struct RulerLook {
+    /// パネルの大きさ
+    size: (i32, i32),
+    /// 配色の明暗
+    dark: bool,
+    /// ズーム (目盛りの数字の大きさ)
+    zoom: i32,
+    /// 列 0 の x 座標 (横スクロールしていれば負になる) と 1 列の幅
+    origin: i32,
+    unit: i32,
+    /// 目盛りを打つ右端
+    right: i32,
+    /// タブ位置 (タブ幅ごとの桁) の示し方
+    tab: i32,
+    tab_marks: RulerTabs,
+    /// 1 DIP の実ピクセル数
+    px: i32,
+    /// キャレットの x 座標
+    caret_x: i32,
+}
+
+impl RulerLook {
+    fn of(panel: &Panel, stc: &StyledTextCtrl) -> Self {
+        let Size { width, height } = panel.get_client_size();
+        let first_doc = scintilla::doc_line_from_visible(stc, scintilla::first_visible_line(stc));
+        let (tab, tab_marks) = {
+            let s = editor::settings_for(stc);
+            (s.editor.tab_cols(), s.editor.ruler_tabs)
+        };
+        Self {
+            size: (width, height),
+            dark: theme::editor_dark(),
+            zoom: stc.get_zoom(),
+            origin: scintilla::point_x_from_position(stc, stc.position_from_line(first_doc)),
+            unit: scintilla::text_width(stc, editor::STYLE_DEFAULT, "0").max(1),
+            right: stc.get_client_size().width.min(width),
+            tab,
+            tab_marks,
+            px: panel.from_dip_int(1).max(1),
+            caret_x: scintilla::point_x_from_position(stc, stc.get_current_pos()),
+        }
+    }
 }
 
 impl Ruler {
@@ -49,6 +100,7 @@ impl Ruler {
             panel,
             container: *container,
             stc,
+            shown: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -56,14 +108,23 @@ impl Ruler {
         &self.panel
     }
 
-    /// 高さをフォントに合わせてから再描画する
+    /// 高さをフォントに合わせてから、見た目が変わっていれば再描画する。
+    /// エディタのスクロールやキャレット移動のたびに呼ばれるが、縦のスクロールではルーラーは変わらない
+    /// (描き直すと目盛り 150 本ほどを引き直すので、スクロール 1 回ごとに数 ms かかる)
     pub fn refresh(&self) {
         let h = ruler_height(&self.stc);
         if self.panel.get_min_size().height != h {
             self.panel.set_min_size(Size::new(-1, h));
             self.container.layout();
         }
-        self.panel.refresh(false, None);
+        if !self.panel.is_shown() {
+            return;
+        }
+        let look = RulerLook::of(&self.panel, &self.stc);
+        if self.shown.borrow().as_ref() != Some(&look) {
+            *self.shown.borrow_mut() = Some(look);
+            self.panel.refresh(false, None);
+        }
     }
 }
 
@@ -74,7 +135,19 @@ fn ruler_height(stc: &StyledTextCtrl) -> i32 {
 
 fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
     let dc = AutoBufferedPaintDC::new(panel);
-    let Size { width, height } = panel.get_client_size();
+    // 描くものは、すべて `RulerLook` から決める (`Ruler::refresh` が、これが同じなら描き直さないため)
+    let RulerLook {
+        size: (width, height),
+        zoom,
+        origin,
+        unit,
+        right,
+        tab,
+        tab_marks,
+        px,
+        caret_x,
+        ..
+    } = RulerLook::of(panel, stc);
     let c = editor::colors();
     dc.set_background(rgb(c.gutter_bg));
     dc.clear();
@@ -82,17 +155,11 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
     dc.draw_line(0, height - 1, width, height - 1);
 
     // 目盛りの数字は UI フォント (設定のフォントはエディタの中身だけ)。ズームには追従する
-    let Some(label_font) = theme::ui_font(false, false, stc.get_zoom()) else {
+    let Some(label_font) = theme::ui_font(false, false, zoom) else {
         return;
     };
     dc.set_font(&label_font);
     dc.set_text_foreground(rgb(c.gutter_fg));
-
-    // 列 0 の x 座標 (横スクロールしていれば負になる) と 1 列の幅
-    let first_doc = scintilla::doc_line_from_visible(stc, scintilla::first_visible_line(stc));
-    let origin = scintilla::point_x_from_position(stc, stc.position_from_line(first_doc));
-    let unit = scintilla::text_width(stc, editor::STYLE_DEFAULT, "0").max(1);
-    let right = stc.get_client_size().width.min(width);
 
     // 画面左にはみ出している列は飛ばす
     let mut col = if origin < 0 {
@@ -101,12 +168,6 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
         0
     };
     dc.set_pen(rgb(c.ruler_tick), 1, PenStyle::Solid);
-    // タブ位置 (タブ幅ごとの桁) の示し方
-    let (tab, tab_marks) = {
-        let s = editor::settings_for(stc);
-        (s.editor.tab_cols(), s.editor.ruler_tabs)
-    };
-    let px = panel.from_dip_int(1).max(1);
     loop {
         let x = origin + col * unit;
         if x >= right {
@@ -146,7 +207,6 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
     }
 
     // キャレット位置の黒いマーカー (下半分、幅 5 DIP)
-    let caret_x = scintilla::point_x_from_position(stc, stc.get_current_pos());
     if caret_x >= 0 && caret_x < right {
         dc.set_pen(rgb(c.separator), 1, PenStyle::Solid);
         dc.set_brush(rgb(c.separator), BrushStyle::Solid);

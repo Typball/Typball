@@ -292,8 +292,37 @@ pub fn margin_left(stc: &StyledTextCtrl) -> i32 {
 }
 
 /// 本文の右側の余白 (px)。折り返しの幅はこのぶん狭くなる
+///
+/// 値が同じでも Scintilla は文書全体の折り返しをやり直すので、変わったときだけ呼ぶこと
+/// (`SCI_SETMARGINLEFT`・`SCI_SETCARETWIDTH`・`SCI_MARKERDEFINE`・`SCI_SETEXTRAASCENT` なども同じ。
+/// 変更の有無を自分で確かめるのは `SCI_SETMARGINWIDTHN` くらい)
 pub fn set_margin_right(stc: &StyledTextCtrl, px: i32) {
     send(stc, SCI_SETMARGINRIGHT, 0, px as isize);
+}
+
+pub fn margin_right(stc: &StyledTextCtrl) -> i32 {
+    const SCI_GETMARGINRIGHT: i32 = 2158;
+    send(stc, SCI_GETMARGINRIGHT, 0, 0) as i32
+}
+
+/// 横スクロールバーの範囲を、描いた行のうちいちばん長いものに合わせて広げさせる
+/// (`SCI_SETSCROLLWIDTHTRACKING`)。
+///
+/// Scintilla は横の範囲を行の長さからは決めず、決まった幅 (既定 2000 px = 半角 250 字ほど) にする。
+/// そのままだと、それより長い行はスクロールバーのつまみでは端まで動かせない (矢印のボタンを押した
+/// ときだけ、範囲が少しずつ広がる)
+pub fn track_scroll_width(stc: &StyledTextCtrl) {
+    const SCI_SETSCROLLWIDTHTRACKING: i32 = 2516;
+    send(stc, SCI_SETSCROLLWIDTHTRACKING, 1, 0);
+}
+
+/// 横スクロールバーの範囲を最初の幅に戻す (文書を入れ替えたとき)。[`track_scroll_width`] は広げる
+/// だけで、長い行が無くなっても狭めない
+pub fn reset_scroll_width(stc: &StyledTextCtrl) {
+    const SCI_SETSCROLLWIDTH: i32 = 2274;
+    /// Scintilla の既定の幅 (px)
+    const DEFAULT_WIDTH: usize = 2000;
+    send(stc, SCI_SETSCROLLWIDTH, DEFAULT_WIDTH, 0);
 }
 
 /// マージンの幅 (px)
@@ -308,6 +337,30 @@ pub fn margin_set_text(stc: &StyledTextCtrl, line: i32, text: &str) {
 
 pub fn margin_set_style(stc: &StyledTextCtrl, line: i32, style: i32) {
     send(stc, SCI_MARGINSETSTYLE, line as usize, style as isize);
+}
+
+/// テキストマージンのその行の文字列が `text` か
+pub fn margin_text_is(stc: &StyledTextCtrl, line: i32, text: &str) -> bool {
+    const SCI_MARGINGETTEXT: i32 = 2531;
+    // lParam が 0 なら長さだけが返る。長さが合うときだけ中身を取る (終端の NUL は書かれない)
+    let len = send(stc, SCI_MARGINGETTEXT, line as usize, 0);
+    if len != text.len() as isize {
+        return false;
+    }
+    let mut buffer = vec![0u8; text.len()];
+    send(
+        stc,
+        SCI_MARGINGETTEXT,
+        line as usize,
+        buffer.as_mut_ptr() as isize,
+    );
+    buffer == text.as_bytes()
+}
+
+/// テキストマージンのその行のスタイル
+pub fn margin_style(stc: &StyledTextCtrl, line: i32) -> i32 {
+    const SCI_MARGINGETSTYLE: i32 = 2533;
+    send(stc, SCI_MARGINGETSTYLE, line as usize, 0) as i32
 }
 
 /// EVT_STC_CHANGE / EVT_STC_MODIFIED を飛ばす変更の種類を絞る
@@ -328,6 +381,57 @@ pub fn line_bytes(stc: &StyledTextCtrl, line: i32) -> Vec<u8> {
     let mut buffer = vec![0u8; len + 1];
     let copied = send(stc, SCI_GETLINE, line, buffer.as_mut_ptr() as isize).max(0) as usize;
     buffer.truncate(copied.min(len));
+    buffer
+}
+
+/// 文書の全文。
+///
+/// `StyledTextCtrl::get_text` は wxString (UTF-16) を経由するので、全文を 2 回変換する (2 MB で 45 ms)。
+/// こちらは Scintilla の持つ UTF-8 をそのまま写す (同じ文書で 4 ms 前後)
+pub fn text(stc: &StyledTextCtrl) -> String {
+    const SCI_GETLENGTH: i32 = 2006;
+    const SCI_GETTEXT: i32 = 2182;
+    let len = send(stc, SCI_GETLENGTH, 0, 0).max(0) as usize;
+    if len == 0 {
+        return String::new();
+    }
+    // SCI_GETTEXT は終端の NUL も書く (wParam は NUL を含めた大きさ)
+    let mut buffer = vec![0u8; len + 1];
+    let copied = send(stc, SCI_GETTEXT, len + 1, buffer.as_mut_ptr() as isize).max(0) as usize;
+    buffer.truncate(copied.min(len));
+    // 文書は UTF-8 で入れてあるので、ふつうはそのまま文字列になる
+    String::from_utf8(buffer).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// 文書の `start..end` の中身とスタイル: 1 バイトごとに、文字のバイト・スタイルのバイトの順 (速い)
+pub fn styled_text(stc: &StyledTextCtrl, start: i32, end: i32) -> Vec<u8> {
+    use std::ffi::{c_char, c_long};
+    const SCI_GETSTYLEDTEXT: i32 = 2015;
+    /// Scintilla.h の `Sci_TextRange` (位置は C の `long`)
+    #[repr(C)]
+    struct TextRange {
+        min: c_long,
+        max: c_long,
+        text: *mut c_char,
+    }
+    let len = usize::try_from(end - start).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    // 終端に NUL が 2 つ書かれる
+    let mut buffer = vec![0u8; len * 2 + 2];
+    let range = TextRange {
+        min: start as c_long,
+        max: end as c_long,
+        text: buffer.as_mut_ptr().cast(),
+    };
+    send(
+        stc,
+        SCI_GETSTYLEDTEXT,
+        0,
+        &range as *const TextRange as isize,
+    );
+    buffer.truncate(len * 2);
     buffer
 }
 

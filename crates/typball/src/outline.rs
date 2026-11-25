@@ -3,7 +3,7 @@
 //! 左ペインに表示する見出しを種別ごとに抜き出す。Typst は構文木の `Heading` ノード、
 //! Markdown は行頭の `#`。行番号はエディタで飛ぶために 0 始まりで持つ。
 
-use typst_syntax::{LinkedNode, SyntaxKind};
+use typst_syntax::{SyntaxKind, SyntaxNode};
 
 use crate::filetype::FileType;
 
@@ -27,41 +27,122 @@ impl OutlineItem {
     }
 }
 
-pub fn outline(text: &str, filetype: FileType) -> Vec<OutlineItem> {
+/// 一覧の書き換え方: 位置 `start` から古い見出し `old_len` 個を、新しい見出し `new_len` 個に替える
+#[derive(Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub start: usize,
+    pub old_len: usize,
+    pub new_len: usize,
+}
+
+/// これより多くの見出しが変わるときは、一覧を入れ直す
+const PATCH_MAX: usize = 64;
+
+/// 見出しの一覧 `old` を `new` にする書き換え (表示が同じ見出しは、前後から数えて除く)。
+/// 変わる数が多すぎるときは None (入れ直した方が速い)。行番号だけの違いは表示に出ないので数えない
+pub fn patch(old: &[OutlineItem], new: &[OutlineItem]) -> Option<Patch> {
+    let same = |(a, b): &(&OutlineItem, &OutlineItem)| a.level == b.level && a.text == b.text;
+    let prefix = old.iter().zip(new).take_while(same).count();
+    let rest = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(rest)
+        .take_while(same)
+        .count();
+    let patch = Patch {
+        start: prefix,
+        old_len: old.len() - prefix - suffix,
+        new_len: new.len() - prefix - suffix,
+    };
+    (patch.old_len + patch.new_len <= PATCH_MAX).then_some(patch)
+}
+
+/// `typst` は、Typst の文書で `text` を解析した構文木が手元にあれば渡す (無ければここで解析する)
+pub fn outline(text: &str, filetype: FileType, typst: Option<&SyntaxNode>) -> Vec<OutlineItem> {
     match filetype {
-        FileType::Typ => typst_outline(text),
+        FileType::Typ => match typst {
+            Some(root) => typst_outline_of(root, text),
+            None => typst_outline(text),
+        },
         FileType::Md => markdown_outline(text),
         FileType::Txt | FileType::Tbdg => Vec::new(),
     }
 }
 
 fn typst_outline(text: &str) -> Vec<OutlineItem> {
-    let root = typst_syntax::parse(text);
+    typst_outline_of(&typst_syntax::parse(text), text)
+}
+
+/// 解析済みの構文木 (`text` を解析したもの) から Typst の見出しを抜き出す。色分けと同じ構文木を
+/// 使い回すためのもの (解析は文書の大きさに比例して時間がかかるので、変更のたびに 2 回やらない)
+pub fn typst_outline_of(root: &SyntaxNode, text: &str) -> Vec<OutlineItem> {
     let mut out = Vec::new();
-    collect_headings(&LinkedNode::new(&root), text, &mut out);
+    collect_headings(root, 0, text, &mut Lines::default(), &mut out);
     out
 }
 
-fn collect_headings(node: &LinkedNode, text: &str, out: &mut Vec<OutlineItem>) {
+/// 行番号を、前に数えた位置の続きから数える。見出しは文書の前から順に見つかるので、見出しごとに
+/// 先頭から数え直さない (数え直すと、見出しの数 × 文書の大きさの時間がかかる)
+#[derive(Default)]
+struct Lines {
+    offset: usize,
+    line: usize,
+}
+
+impl Lines {
+    /// バイトオフセットが属する 0 始まりの行番号
+    fn line_of(&mut self, text: &str, offset: usize) -> usize {
+        let offset = offset.min(text.len());
+        if offset < self.offset {
+            // 前へは戻らないはずだが、戻ったら数え直す
+            *self = Self::default();
+        }
+        self.line += text.as_bytes()[self.offset..offset]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        self.offset = offset;
+        self.line
+    }
+}
+
+/// 見出しを文書の前から順に集める。`offset` は `node` の先頭のバイトオフセット。
+///
+/// 変更のたびに呼ぶので、構文木の全部の節は通らない:
+/// - 節ごとに親をたどれる形 (`LinkedNode`) にはしない。位置は子の長さを足していけば分かる
+/// - 見出しの印 `=` を含まない節の中には見出しが無いので、入らない (本文の段落はここで飛ばせる)
+fn collect_headings(
+    node: &SyntaxNode,
+    offset: usize,
+    text: &str,
+    lines: &mut Lines,
+    out: &mut Vec<OutlineItem>,
+) {
+    let end = (offset + node.len()).min(text.len());
+    if node.children().len() == 0 || !text.as_bytes()[offset.min(end)..end].contains(&b'=') {
+        return;
+    }
     if node.kind() == SyntaxKind::Heading {
         let marker_len = node
             .children()
             .find(|c| c.kind() == SyntaxKind::HeadingMarker)
-            .map(|m| m.get().len())
+            .map(|m| m.len())
             .unwrap_or(1);
-        let start = node.offset();
-        let end = (start + node.get().len()).min(text.len());
-        let body = &text[start.min(end)..end];
+        let body = &text[offset.min(end)..end];
         let title = body[marker_len.min(body.len())..].trim().to_string();
         out.push(OutlineItem {
             level: marker_len.max(1),
             text: title,
-            line: line_of(text, node.offset()),
+            line: lines.line_of(text, offset),
         });
         return;
     }
+    let mut child_offset = offset;
     for child in node.children() {
-        collect_headings(&child, text, out);
+        collect_headings(child, child_offset, text, lines, out);
+        child_offset += child.len();
     }
 }
 
@@ -114,17 +195,35 @@ fn front_matter_lines(text: &str) -> usize {
         .map_or(0, |i| i + 2)
 }
 
-/// バイトオフセットが属する 0 始まりの行番号
-fn line_of(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())]
-        .bytes()
-        .filter(|b| *b == b'\n')
-        .count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_numbers_are_counted_incrementally() {
+        let text = "a\nb\r\nc\n\nd";
+        let mut lines = Lines::default();
+        assert_eq!(lines.line_of(text, 0), 0);
+        assert_eq!(lines.line_of(text, 2), 1);
+        // 同じ位置をもう一度聞いても変わらない
+        assert_eq!(lines.line_of(text, 2), 1);
+        assert_eq!(lines.line_of(text, 5), 2);
+        assert_eq!(lines.line_of(text, 8), 4);
+        // 文書の外は末尾として数える
+        assert_eq!(lines.line_of(text, 999), 4);
+        // 前へ戻っても正しい
+        assert_eq!(lines.line_of(text, 3), 1);
+    }
+
+    #[test]
+    fn typst_headings_inside_blocks_are_found() {
+        // 見出しは内容ブロックの中にも書ける。`=` のある節だけをたどっても見つかる
+        let src = "text a = b\n#block[\n= Inner\n]\n#let x = 1\n= Last\n";
+        let items = typst_outline(src);
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].line, items[0].text.as_str()), (2, "Inner"));
+        assert_eq!((items[1].line, items[1].text.as_str()), (5, "Last"));
+    }
 
     #[test]
     fn typst_headings_with_levels_and_lines() {
@@ -184,6 +283,62 @@ mod tests {
         // 閉じていない開きの後ろは、ふつうの Markdown として読む
         let src = "{{< highlight bash >}}\n# C\n";
         assert_eq!(markdown_outline(src).len(), 1);
+    }
+
+    #[test]
+    fn list_patches_keep_the_unchanged_headings() {
+        let item = |level: usize, text: &str, line: usize| OutlineItem {
+            level,
+            text: text.into(),
+            line,
+        };
+        let old = [item(1, "A", 0), item(2, "B", 3), item(1, "C", 9)];
+        // 行がずれただけ: 何も書き換えない
+        let moved = [item(1, "A", 0), item(2, "B", 4), item(1, "C", 10)];
+        let p = patch(&old, &moved).unwrap();
+        assert_eq!((p.old_len, p.new_len), (0, 0));
+        // 1 つ書き換え
+        let renamed = [item(1, "A", 0), item(2, "Bx", 3), item(1, "C", 9)];
+        assert_eq!(
+            patch(&old, &renamed),
+            Some(Patch {
+                start: 1,
+                old_len: 1,
+                new_len: 1
+            })
+        );
+        // 1 つ足す・1 つ消す
+        let added = [
+            item(1, "A", 0),
+            item(2, "B", 3),
+            item(2, "N", 5),
+            item(1, "C", 9),
+        ];
+        assert_eq!(
+            patch(&old, &added),
+            Some(Patch {
+                start: 2,
+                old_len: 0,
+                new_len: 1
+            })
+        );
+        assert_eq!(
+            patch(&added, &old),
+            Some(Patch {
+                start: 2,
+                old_len: 1,
+                new_len: 0
+            })
+        );
+        // 同じ見出しが並んでいても、前後から数えた数が重ならない
+        let twice = [item(1, "A", 0), item(1, "A", 1)];
+        let once = [item(1, "A", 0)];
+        let p = patch(&twice, &once).unwrap();
+        assert_eq!((p.start, p.old_len, p.new_len), (1, 1, 0));
+        // 多すぎるときは入れ直す
+        let many: Vec<OutlineItem> = (0..200).map(|i| item(1, &i.to_string(), i)).collect();
+        assert_eq!(patch(&old, &many), None);
+        assert!(patch(&[], &old).is_some());
     }
 
     #[test]

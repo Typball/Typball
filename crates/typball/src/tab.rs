@@ -67,12 +67,21 @@ use crate::preview::TypstView;
 use crate::scintilla;
 use crate::settings::{self, BottomWidth, PanePosition, PaneSizes, Settings};
 use crate::tabbar::{TabBar, TabItem};
+use crate::typstyle::TypstStyler;
 use crate::webpreview::{self, WebPreview};
 
 /// 置き場の最小の大きさ (DIP)
 const MIN_PANE: i32 = 80;
 /// プレビューを組み直すまでの待ち時間 (ms)。連続する変更とサイズイベントをまとめる
 const RENDER_DELAY_MS: i32 = 20;
+/// 組み直しにこれ以上かかる文書は、入力が止まるまで組み直しを待つ ([`render_delay`])
+const SLOW_RENDER_MS: u32 = 50;
+/// これより小さい Typst の文書は、変更のたびに全文を解析して色を付ける (10 ms かからない)。大きい文書は
+/// 変わった所だけ解析し直す (`TypstStyler::update`。まれに全文の解析とずれるので、入力が止まったら
+/// 合わせ直す)
+const TYPST_INCREMENTAL_BYTES: usize = 128 * 1024;
+/// 組み直しを待つ時間の上限 (ms)
+const MAX_RENDER_DELAY_MS: u32 = 1500;
 /// ペインのヘッダのメニューの ID: PANE_MENU_BASE + ペイン番号 * PANE_MENU_SLOTS + 項目
 pub const PANE_MENU_BASE: i32 = wxdragon::id::ID_HIGHEST + 200;
 /// ペイン 1 つぶんの ID の数 (項目は 0..=PANE_MENU_LAST_ITEM)
@@ -465,6 +474,16 @@ pub struct Tab {
     render_timer: Rc<Timer<Panel>>,
     tracker: Rc<RefCell<ChangeTracker>>,
     items: Rc<RefCell<Vec<OutlineItem>>>,
+    /// `items` を入れてあるアウトラインの一覧 (ハンドル。まだ入れていなければ 0)
+    outline_list: Rc<Cell<usize>>,
+    /// 前回のプレビューの組み直しにかかった時間 (ms)。重い文書では、組み直しを入力が止まるまで待つ
+    render_ms: Rc<Cell<u32>>,
+    /// まだ後始末をしていない変更 (`process_changes`)
+    pending: Rc<Cell<PendingChanges>>,
+    /// Typst の文書の構文木とスタイルの控え (Typst のタブで、色分けしているときだけある)
+    typst: Rc<RefCell<Option<TypstStyler>>>,
+    /// Typst の色分けを差分で付けた後、全文の解析と合わせ直していない
+    typst_stale: Rc<Cell<bool>>,
     /// set_text 中は変更イベントを無視する
     loading: Rc<Cell<bool>>,
     /// 全文の文字数 (変更のたびに数え直す)
@@ -484,6 +503,16 @@ pub struct Tab {
     backup_written: Rc<Cell<bool>>,
     /// 待つのをやめた保存 (裏で続いている)。終わるまで次の保存はしない
     pending_save: Rc<RefCell<Option<PendingSave>>>,
+}
+
+/// まだ後始末をしていない変更 (エディタの挿入・削除の通知を数えたもの)
+#[derive(Clone, Copy, Default)]
+struct PendingChanges {
+    /// 挿入・削除の回数
+    count: u32,
+    /// 最初の通知が来たときのキャレットの位置と行
+    caret_pos: i32,
+    caret_line: i32,
 }
 
 /// 裏で続いている保存
@@ -640,6 +669,11 @@ impl Tab {
             render_timer,
             tracker: Rc::new(RefCell::new(ChangeTracker::new(""))),
             items: Rc::new(RefCell::new(Vec::new())),
+            outline_list: Rc::new(Cell::new(0)),
+            render_ms: Rc::new(Cell::new(0)),
+            pending: Rc::new(Cell::new(PendingChanges::default())),
+            typst: Rc::new(RefCell::new(None)),
+            typst_stale: Rc::new(Cell::new(false)),
             loading: Rc::new(Cell::new(false)),
             char_count: Rc::new(Cell::new(0)),
             eol_counts: Rc::new(Cell::new(EolCounts::default())),
@@ -696,34 +730,37 @@ impl Tab {
     fn bind_events(&self) {
         let stc = self.stc;
 
-        // テキスト変更: 再ハイライト + 編集行マーカー + 行番号 + アウトライン + プレビュー
+        // テキスト変更: ここでは数えるだけ。色分け・編集行マーカー・行番号・アウトライン・プレビューの
+        // 付け直しは、次に描く直前にまとめて 1 回行う (`process_changes`)。
+        // この通知は挿入・削除 1 回ごとに来る。すべて置換・改行コードの変換・複数行の字下げ・それらを
+        // 元に戻す操作は何千回もの挿入・削除になるので、そのたびに全文を見る処理をすると何分も固まる
         stc.on_stc_change({
             let tab = self.clone();
             move |_| {
+                editor::note_change(&stc);
                 if tab.loading.get() {
                     return;
                 }
                 tab.backup_dirty.set(true);
-                if tab.large.get() {
-                    // 全文を取り出して付け直す処理 (色分け・編集行・アウトライン・プレビュー) は
-                    // しない。タイトルの「*」と行桁だけ
-                    tab.update_title();
-                    tab.update_status();
-                    return;
+                let mut pending = tab.pending.get();
+                if pending.count == 0 {
+                    // 編集した行の推定に使う (Scintilla は挿入の通知をキャレットを動かす前に出す)
+                    pending.caret_pos = stc.get_current_pos();
+                    pending.caret_line = stc.get_current_line();
                 }
-                let text = stc.get_text();
-                tab.tracker.borrow_mut().update(&stc, &text);
-                tab.refresh_from_text(&text);
-                tab.update_title();
-                tab.update_status();
+                pending.count = pending.count.saturating_add(1);
+                tab.pending.set(pending);
             }
         });
-        // キャレット移動・スクロール・ズームなど
+        // キャレット移動・スクロール・ズームなど。変更の後は、Scintilla が描く直前にこの通知を出す
         stc.on_stc_update_ui({
             let tab = self.clone();
             move |_| {
+                tab.process_changes();
                 editor::update_brace_highlight(&stc);
                 editor::update_margins(&stc, &settings::get());
+                // スクロールで見えるようになった行に行番号を付ける (この通知は描く直前に来る)
+                editor::ensure_line_numbers(&stc);
                 tab.refresh_decorations();
                 tab.update_status();
                 tab.sync_preview_scroll();
@@ -733,6 +770,8 @@ impl Tab {
         // エディタが自分を描いた直後に、同じ描画の中で不可視文字の記号を描き足す (marks.rs)
         crate::marks::on_painted(&stc, move |dc, update, composing| {
             crate::marks::paint(&stc, &editor::settings_for(&stc), dc, update, composing);
+            // 通知の出ない変化 (折り返しのやり直しなど) で見える行が増えていたら、行番号を付ける
+            editor::ensure_line_numbers(&stc);
         });
         // エディタの大きさが変わったらルーラーと右側行番号も描き直す。
         // 「指定文字数で折り返し」の右余白もエディタの幅で決まる
@@ -741,6 +780,7 @@ impl Tab {
             move |_| {
                 // 拡大率の違うモニターへ移ったときもここに来るので、余白などの寸法ごと合わせ直す
                 editor::update_margins(&stc, &settings::get());
+                editor::ensure_line_numbers(&stc);
                 tab.refresh_decorations()
             }
         });
@@ -750,7 +790,7 @@ impl Tab {
         });
         self.render_timer.on_tick({
             let tab = self.clone();
-            move |_| tab.render_preview()
+            move |_| tab.on_render_timer()
         });
         // 右クリックメニュー。Scintilla 自身のメニューは止めてある (disable_popup) ので
         // wxEVT_CONTEXT_MENU がエディタから親の editor_box へ伝わってくる。
@@ -1281,9 +1321,39 @@ impl Tab {
     fn request_render(&self) {
         let has_target = self.active_content(Pane::Preview).is_some()
             || self.active_content(Pane::Console).is_some();
-        if has_target && self.filetype().has_preview() {
-            self.render_timer.start(RENDER_DELAY_MS, true);
+        // Typst の色分けの合わせ直しも、このタイマーで行う (プレビューを出していなくても)
+        if (has_target && self.filetype().has_preview()) || self.typst_stale.get() {
+            self.render_timer
+                .start(render_delay(self.render_ms.get()), true);
         }
+    }
+
+    /// 入力が止まった (`request_render` のタイマー): Typst の色分けを全文の解析と合わせ直し、
+    /// プレビューを組み直す。かかった時間を覚えておき、重い文書では次の待ち時間を延ばす
+    fn on_render_timer(&self) {
+        let started = std::time::Instant::now();
+        self.process_changes();
+        self.resync_typst();
+        self.render_preview();
+        self.render_ms
+            .set(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    }
+
+    /// Typst の色分けを、全文を解析し直したものに合わせる (差分で付けた後だけ)。
+    /// アウトラインも同じ構文木から作っているので、違っていたら作り直す
+    fn resync_typst(&self) {
+        if !self.typst_stale.replace(false) {
+            return;
+        }
+        let text = self.text();
+        let mut typst = self.typst.borrow_mut();
+        let Some(styler) = typst.as_mut() else {
+            return;
+        };
+        styler.resync(&self.stc, &text);
+        editor::note_change(&self.stc);
+        // 一覧は、変わった見出しだけ書き換わる (ふつうは何も変わらない)
+        self.refresh_outline(&text, Some(styler.root()));
     }
 
     /// プレビューを今すぐ組み直し、結果をコンソールに出す (タイマーから呼ばれる)。
@@ -1334,21 +1404,49 @@ impl Tab {
         }
     }
 
-    fn refresh_outline(&self, text: &str) {
+    /// アウトラインを `text` から作り直す。`typst` は、Typst の文書で `text` を解析した構文木が
+    /// 手元にあれば渡す
+    fn refresh_outline(&self, text: &str, typst: Option<&typst_syntax::SyntaxNode>) {
         let Some(list) = self.active_outline_list() else {
             return;
         };
-        let items = outline::outline(text, self.filetype());
-        let labels: Vec<String> = items.iter().map(|it| it.label()).collect();
-        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        list.set_items(&refs);
+        let items = outline::outline(text, self.filetype(), typst);
+        // 一覧は、変わった見出しだけ書き換える。入れ直すのは遅く (300 見出しで 140 ms)、本文を 1 文字
+        // 打つたびに入れ直すと、見出しの多い文書では入力が引っかかる。本文の編集では見出しの文字は
+        // 変わらない (行がずれるだけ) ので、ほとんどの場合は一覧に触らない
+        let key = list.handle_ptr() as usize;
+        let old = self.items.replace(Vec::new());
+        // この一覧に `old` が入っているか (ペインを出し直すと、一覧は空で作り直される)
+        let filled =
+            self.outline_list.replace(key) == key && list.get_count() as usize == old.len();
+        let patch = filled.then(|| outline::patch(&old, &items)).flatten();
+        match patch {
+            Some(patch) => {
+                // 前後の同じ見出しはそのままにして、間だけ書き換える・消す・足す
+                let common = patch.old_len.min(patch.new_len);
+                for i in 0..common {
+                    list.set_string((patch.start + i) as u32, &items[patch.start + i].label());
+                }
+                for i in (common..patch.old_len).rev() {
+                    list.delete((patch.start + i) as u32);
+                }
+                for i in common..patch.new_len {
+                    list.insert(&items[patch.start + i].label(), patch.start + i);
+                }
+            }
+            None => {
+                let labels: Vec<String> = items.iter().map(|it| it.label()).collect();
+                let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+                list.set_items(&refs);
+            }
+        }
         *self.items.borrow_mut() = items;
         self.sync_outline_selection();
     }
 
     fn refresh_pane_content(&self, which: Pane) {
         match which {
-            Pane::Outline => self.refresh_outline(&self.text()),
+            Pane::Outline => self.refresh_outline(&self.text(), None),
             Pane::Preview | Pane::Console => self.request_render(),
         }
     }
@@ -1988,6 +2086,7 @@ impl Tab {
             }
         }
         editor::forget(&self.stc);
+        crate::marks::forget(&self.stc);
         for which in Pane::ALL {
             self.destroy_float(which);
         }
@@ -2077,7 +2176,7 @@ impl Tab {
     pub fn text(&self) -> String {
         match self.diagram() {
             Some(diagram) => diagram.text(),
-            None => self.stc.get_text(),
+            None => scintilla::text(&self.stc),
         }
     }
 
@@ -2126,19 +2225,65 @@ impl Tab {
         );
         self.loading.set(true);
         self.stc.set_text(text);
+        // 前の文書の長い行に合わせて広がっていた横スクロールの範囲を戻す
+        scintilla::reset_scroll_width(&self.stc);
         if !modified {
             // 開いた直後の内容を「元の状態」にする (Undo で消えず、変更扱いにもならない)
             self.stc.empty_undo_buffer();
             self.stc.set_save_point();
         }
         self.loading.set(false);
+        // 全文を入れ替えた: 数えてあった変更は捨て、色分けは最初から付け直す (エディタのスタイルは
+        // すべて 0 に戻っている)
+        self.pending.set(PendingChanges::default());
+        *self.typst.borrow_mut() = None;
         *self.tracker.borrow_mut() = if large {
             ChangeTracker::new("")
         } else {
             ChangeTracker::new(text)
         };
         editor::clear_change_marks(&self.stc, true, true);
-        self.refresh_from_text(text);
+        self.refresh_from_text(text, false);
+    }
+
+    /// 数えてあった変更 (`on_stc_change`) の後始末をする: 色分け・編集行のマーカー・行番号・アウトライン・
+    /// プレビュー・タイトルの「*」・ステータスバー。変更が無ければ何もしない。
+    ///
+    /// ふつうは、変更の後で Scintilla が描く直前に出す UpdateUI 通知から呼ばれる (描く前に済むので、
+    /// 色の付いていない文字が見えることは無い)。描画を待たずに結果が要る所 (保存の後始末など) と、
+    /// 描画が来ないときのための定期的な呼び出し (`flush_changes`) からも呼ぶ
+    fn process_changes(&self) {
+        let pending = self.pending.take();
+        if pending.count == 0 {
+            return;
+        }
+        if self.large.get() {
+            // 全文を取り出して付け直す処理 (色分け・編集行・アウトライン・プレビュー) は
+            // しない。タイトルの「*」と行桁だけ。スタイルは付けないが「付けてある」ことにしておく
+            // (文字を挿入すると Scintilla はそこから先を「まだ」とみなし、描くたびにスタイルを求めてくる)
+            self.stc.start_styling(self.stc.get_length());
+            self.update_title();
+            self.update_status();
+            return;
+        }
+        let text = scintilla::text(&self.stc);
+        let single = pending.count == 1;
+        self.tracker.borrow_mut().update(
+            &self.stc,
+            &text,
+            pending.caret_pos,
+            pending.caret_line,
+            single,
+        );
+        self.refresh_from_text(&text, single);
+        self.update_title();
+        self.update_status();
+    }
+
+    /// まだ後始末をしていない変更があれば、今する (ウィンドウのタイマーから。エディタが描かれないと
+    /// UpdateUI 通知が来ないので、その保険)
+    pub fn flush_changes(&self) {
+        self.process_changes();
     }
 
     /// 大きなファイルとして開いている (色分けなどを止めている) か
@@ -2177,6 +2322,8 @@ impl Tab {
             self.update_title();
             return;
         }
+        // 保存の直前の変更にも、編集行の印を付けてから「保存済み」に替える
+        self.process_changes();
         self.stc.set_save_point();
         let settings = settings::get();
         editor::mark_changes_saved(&self.stc, &settings);
@@ -2220,28 +2367,45 @@ impl Tab {
         if self.is_diagram() {
             return;
         }
+        self.process_changes();
         editor::clear_change_marks(&self.stc, !saved_only, true);
         editor::refresh_line_numbers(&self.stc, &settings::get());
         self.refresh_decorations();
     }
 
-    /// 構文・行番号・アウトライン・プレビューをテキストから引き直す
-    fn refresh_from_text(&self, text: &str) {
+    /// 構文・行番号・アウトライン・プレビューをテキストから引き直す (`text` はエディタの今の全文)。
+    /// `single` は、前に引き直してからの変化が 1 回の挿入か 1 回の削除だけのとき true
+    /// (Typst の色分けを、変わった所だけ付け直せる)
+    fn refresh_from_text(&self, text: &str, single: bool) {
         let settings = settings::get();
         let filetype = self.filetype();
-        if self.large.get() {
-            // 色分け無し (全文をスタイル 0 に)。アウトラインとプレビューも作らない
-            editor::restyle(&self.stc, text, FileType::Txt);
+        if filetype == FileType::Typ && !self.large.get() {
+            // Typst: 構文木を持っておき、色分けとアウトラインで同じものを使う
+            let mut typst = self.typst.borrow_mut();
+            match typst.as_mut() {
+                Some(styler) if text.len() >= TYPST_INCREMENTAL_BYTES => {
+                    styler.update(&self.stc, text, single);
+                    self.typst_stale.set(true);
+                }
+                _ => *typst = Some(TypstStyler::new(&self.stc, text)),
+            }
         } else {
+            *self.typst.borrow_mut() = None;
+            // 軽量モードは色分け無し (全文をスタイル 0 に)。アウトラインとプレビューも作らない
+            let filetype = if self.large.get() {
+                FileType::Txt
+            } else {
+                filetype
+            };
             editor::restyle(&self.stc, text, filetype);
         }
+        // スタイルが変わった (太字は幅が違うので、折り返しの位置も変わりうる)
+        editor::note_change(&self.stc);
         editor::update_margins(&self.stc, &settings);
         editor::refresh_line_numbers(&self.stc, &settings);
-        self.char_count.set(scintilla::count_characters(
-            &self.stc,
-            0,
-            self.stc.get_length(),
-        ));
+        // 文字数は手元の全文で数える (エディタの中身と同じもの)。Scintilla に数えさせる
+        // (SCI_COUNTCHARACTERS) と 1 文字ずつ進むので、2 MB で 10 ms かかる
+        self.char_count.set(scintilla::pos(text.chars().count()));
         // ステータスバーの「混在」の警告用。軽量モードは開いたときにしかここへ来ないので、その後の編集で
         // 混ざっても分からない
         self.eol_counts.set(EolCounts::of(text.as_bytes()));
@@ -2249,7 +2413,10 @@ impl Tab {
             self.refresh_decorations();
             return;
         }
-        self.refresh_outline(text);
+        {
+            let typst = self.typst.borrow();
+            self.refresh_outline(text, typst.as_ref().map(TypstStyler::root));
+        }
         self.request_render();
         self.refresh_decorations();
     }
@@ -2262,6 +2429,7 @@ impl Tab {
 
     /// 種別が変わった (名前を付けて保存で拡張子が変わった) とき
     pub fn filetype_changed(&self) {
+        self.process_changes();
         let filetype = self.filetype();
         // 図 ⇔ テキストの切り替え: 中身を今のエディタから取り出して、新しい種別のエディタに入れ直す
         // (図を .svg や .txt で保存すると SVG のソースになり、その逆は図として開き直す)。
@@ -2294,7 +2462,7 @@ impl Tab {
                 .window()
                 .show(settings.editor.line_numbers.right());
             self.editor_box.layout();
-            self.refresh_from_text(&self.text());
+            self.refresh_from_text(&self.text(), false);
         }
         self.update_title();
         self.update_status();
@@ -2729,6 +2897,19 @@ fn markdown_log(text: &str, elapsed_ms: u128, web: Option<&WebPreview>) -> Vec<S
     lines
 }
 
+/// 変更からプレビューを組み直すまでの待ち時間 (ms)。`last_ms` は前回の組み直しにかかった時間。
+///
+/// 組み直しは GUI スレッドで走るので、その間は入力を受け付けない。すぐ終わる文書は今までどおり
+/// ほぼ即時に組み直し、時間のかかる文書 (数 MB など) は、かかった時間の 3 倍 (最長 1.5 秒) 入力が
+/// 止まるまで待つ。打っている間は組み直さないので、入力が 1 文字ごとに引っかからない
+fn render_delay(last_ms: u32) -> i32 {
+    if last_ms < SLOW_RENDER_MS {
+        RENDER_DELAY_MS
+    } else {
+        last_ms.saturating_mul(3).min(MAX_RENDER_DELAY_MS) as i32
+    }
+}
+
 /// 設定 `files.large_file_mb` を超える大きさか (0 なら無制限)
 pub fn is_large(len: usize, settings: &Settings) -> bool {
     settings
@@ -2758,6 +2939,17 @@ mod tests {
         );
         assert_eq!(parse_location("warning: 3:1: unused"), Some((3, 1)));
         assert_eq!(parse_location("Typst: OK (2 pages, 15 ms)"), None);
+    }
+
+    #[test]
+    fn slow_renders_wait_for_a_pause_in_typing() {
+        // すぐ終わる文書は今までどおり
+        assert_eq!(render_delay(0), RENDER_DELAY_MS);
+        assert_eq!(render_delay(SLOW_RENDER_MS - 1), RENDER_DELAY_MS);
+        // 時間のかかる文書は、かかった時間の 3 倍。上限あり
+        assert_eq!(render_delay(100), 300);
+        assert_eq!(render_delay(10_000), MAX_RENDER_DELAY_MS as i32);
+        assert_eq!(render_delay(u32::MAX), MAX_RENDER_DELAY_MS as i32);
     }
 
     /// ペインのメニューの項目は、ペイン 1 つぶんの ID の数に収まる (あふれると次のペインの項目として動く)

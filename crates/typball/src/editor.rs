@@ -18,7 +18,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use typst_syntax::{highlight, LinkedNode, Tag};
+use typst_syntax::Tag;
 use wxdragon::prelude::*;
 
 use crate::filetype::FileType;
@@ -60,6 +60,21 @@ thread_local! {
     /// エディタごとのファイル種別 (種別ごとのエディタ設定を引くため)。`Tab` が作るときと種別が変わったときに入れる
     static FILETYPES: std::cell::RefCell<std::collections::HashMap<usize, FileType>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// エディタごとの、編集行のマーカーの今の定義 (帯を描くか, 未保存の色, 保存済みの色)。
+    /// 同じ定義を送り直さないために覚えておく ([`update_margins`])
+    static MARKERS: std::cell::RefCell<std::collections::HashMap<usize, (bool, u32, u32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// エディタごとの、対応括弧の強調を掛けてある 2 つの位置 (無ければ -1) と、それを求めたときの
+    /// (キャレットの位置, 文書の版)。[`update_brace_highlight`] / [`brace_positions`]
+    static BRACES: std::cell::RefCell<std::collections::HashMap<usize, ([i32; 2], (i32, u64))>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// エディタごとの文書の版 ([`note_change`] / [`revision`])
+    static REVISIONS: std::cell::RefCell<std::collections::HashMap<usize, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// エディタごとの、左側マージンに行番号を付けてある行の範囲 [先頭, 末尾)。無ければどの行も付け直しが要る
+    /// ([`refresh_line_numbers`] / [`ensure_line_numbers`])
+    static NUMBERED: std::cell::RefCell<std::collections::HashMap<usize, (i32, i32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// このエディタのファイル種別を覚える (種別ごとのエディタ設定 `[filetypes.*.editor]` を当てるため)
@@ -70,6 +85,27 @@ pub fn set_filetype(stc: &StyledTextCtrl, filetype: FileType) {
 /// エディタを捨てるときに呼ぶ (同じアドレスに別のエディタが作られても、前の種別を引かないように)
 pub fn forget(stc: &StyledTextCtrl) {
     FILETYPES.with(|m| m.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+    MARKERS.with(|m| m.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+    NUMBERED.with(|m| m.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+    BRACES.with(|m| m.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+    REVISIONS.with(|m| m.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+}
+
+/// 文書の中身かスタイルが変わったことを記録する (`Tab` が変更の通知と色分けの後に呼ぶ)。
+/// 文書の全体を見ないと分からない結果を覚えておく所 (対応括弧・記号の位置) が、[`revision`] と比べて
+/// 作り直すかどうかを決める
+pub fn note_change(stc: &StyledTextCtrl) {
+    REVISIONS.with(|m| *m.borrow_mut().entry(stc.handle_ptr() as usize).or_insert(0) += 1);
+}
+
+/// 文書の版。中身かスタイルが変わるたびに増える ([`note_change`])
+pub fn revision(stc: &StyledTextCtrl) -> u64 {
+    REVISIONS.with(|m| {
+        m.borrow()
+            .get(&(stc.handle_ptr() as usize))
+            .copied()
+            .unwrap_or(0)
+    })
 }
 
 /// `settings` を、このエディタのファイル種別で有効なエディタ設定に入れ替えたもの (読むためだけに使う)。
@@ -287,8 +323,18 @@ pub fn font(settings: &Settings, extra_pt: i32, bold: bool) -> Option<Font> {
 /// エディタの見た目 (フォント・マージン・配色) を初期化する
 pub fn setup_editor(stc: &StyledTextCtrl, settings: &Settings) {
     let settings = &resolved(stc, settings);
-    // レクサは使わず、アプリ側で全文にスタイルを付ける
-    stc.set_lexer_typed(Lexer::Container);
+    // 新しいエディタには、マーカーの定義も行番号もまだ無い。前のエディタと同じアドレスに作られても、
+    // その控えを引き継がない ([`forget`] を通らずに捨てられたエディタがあっても困らないように)
+    let key = stc.handle_ptr() as usize;
+    MARKERS.with(|m| m.borrow_mut().remove(&key));
+    NUMBERED.with(|m| m.borrow_mut().remove(&key));
+    // レクサは使わず、アプリ側で全文にスタイルを付ける (wxSTC_LEX_CONTAINER = 0)。
+    // wxDragon 0.9.24 の `Lexer::Container` は使わないこと: 値が 2 で、Scintilla では Python のレクサになる。
+    // その状態だと、スタイルがまだ付いていない所を描くたびに Scintilla が Python として色を付ける
+    // (変更の直後に全文を付け直している間は上書きされて見えなかったが、付け直しを描く直前に回したり、
+    // 軽量モードで付け直さなかったりすると、編集した所から下が Python の色になる)
+    const LEX_CONTAINER: i32 = 0;
+    stc.set_lexer(LEX_CONTAINER);
 
     // 変更イベントはテキストの挿入・削除 (が終わった後) だけにする。
     // - 既定ではマーカーやマージン文字列の変更でも EVT_STC_CHANGE が飛ぶので、変更ハンドラで
@@ -316,6 +362,8 @@ pub fn setup_editor(stc: &StyledTextCtrl, settings: &Settings) {
 
     // 現在行の強調 (色は apply_colors)
     stc.set_caret_line_visible(true);
+    // 横スクロールバーの範囲を、長い行に合わせて広げる
+    scintilla::track_scroll_width(stc);
 
     apply_settings(stc, settings);
 }
@@ -459,11 +507,16 @@ pub fn update_margins(stc: &StyledTextCtrl, settings: &Settings) {
     } else {
         MarkerSymbol::Empty
     };
-    for (marker, colour) in [
-        (MARKER_MODIFIED, colors().modified),
-        (MARKER_SAVED, colors().saved),
-    ] {
-        stc.marker_define_symbol(marker, symbol, rgb(colour), rgb(colour));
+    // マーカーの定義は、変わったときだけ送る。この関数はスクロールやキャレット移動のたびに呼ばれるが、
+    // SCI_MARKERDEFINE (と色の設定) は値が同じでも Scintilla のスタイル情報を無効にし、次の描画で
+    // 全スタイルのフォントを作り直させる (1 回の描画が数十 ms になる)
+    let markers = (strip > 0, colors().modified, colors().saved);
+    let key = stc.handle_ptr() as usize;
+    let changed = MARKERS.with(|m| m.borrow_mut().insert(key, markers) != Some(markers));
+    if changed {
+        for (marker, colour) in [(MARKER_MODIFIED, markers.1), (MARKER_SAVED, markers.2)] {
+            stc.marker_define_symbol(marker, symbol, rgb(colour), rgb(colour));
+        }
     }
     update_wrap_margin(stc, settings);
 }
@@ -486,30 +539,80 @@ fn update_wrap_margin(stc: &StyledTextCtrl, settings: &Settings) {
     } else {
         1
     };
-    scintilla::set_margin_right(stc, right);
+    // 変わったときだけ送る。SCI_SETMARGINRIGHT は値が同じでも、スタイル情報を無効にしたうえで文書全体の
+    // 折り返しをやり直させる。スクロールのたびに送ると、大きな文書ではそのたびに全体を折り返し直し、
+    // 次のクリックやキー入力でその残りをまとめて片付けるので、数秒固まる
+    if scintilla::margin_right(stc) != right {
+        scintilla::set_margin_right(stc, right);
+    }
 }
 
-/// 左側マージンの行番号文字列を全行付け直す (編集した行は太字)。
-/// テキストマージンの文字列は行の挿入・削除でずれるので、変更のたびに呼ぶ。
+/// 画面の上下に、余分に行番号を付けておく行数。この行数ぶんスクロールするまでは付け直さない
+const NUMBER_PAD: i32 = 100;
+
+/// 左側マージンの行番号文字列を付け直す (編集した行は太字)。
+/// テキストマージンの文字列は行の挿入・削除でずれ、太字かどうかは編集行の印で決まるので、
+/// テキストか印が変わるたびに呼ぶ。
+///
+/// 付けるのは画面に出ている行とその上下 ([`NUMBER_PAD`]) だけ。全行に付けると、行数に比例した時間が
+/// 変更のたびにかかる (13 万行で 1 秒)。画面の外の行は、見えるようになる前に [`ensure_line_numbers`] が付ける
 pub fn refresh_line_numbers(stc: &StyledTextCtrl, settings: &Settings) {
-    let settings = &resolved(stc, settings);
-    if !settings.editor.line_numbers.left() {
+    NUMBERED.with(|m| m.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+    if resolved(stc, settings).editor.line_numbers.left() {
+        ensure_line_numbers(stc);
+    }
+}
+
+/// 画面に出ている行に、左側マージンの行番号が付いているようにする (付いていれば何もしない)。
+/// 見える行が変わるとき (スクロール・大きさの変更) と、エディタを描いた後に呼ぶ。
+///
+/// スクロールでは、Scintilla が描く直前に出す通知 (UpdateUI) の中で付くので、番号の無い行が見えることは
+/// 無い。折り返しのやり直しで見える行が増えたときなど、通知の出ない変化は、描いた後の呼び出しで拾う
+/// (そのときは描き直しがもう 1 回走る)
+pub fn ensure_line_numbers(stc: &StyledTextCtrl) {
+    // 行番号を出していない / 大きなファイルで Scintilla 自身の行番号マージンにしてある
+    if scintilla::margin_width(stc, MARGIN_LINENUMBERS) <= 0
+        || scintilla::margin_type(stc, MARGIN_LINENUMBERS) == scintilla::SC_MARGIN_NUMBER
+    {
         return;
     }
-    // 大きなファイルでは Scintilla 自身の行番号マージンにしてある (全行の文字列を付け直さない)
-    if scintilla::margin_type(stc, MARGIN_LINENUMBERS) == scintilla::SC_MARGIN_NUMBER {
+    let count = stc.get_line_count();
+    if count <= 0 {
         return;
     }
-    let highlight = settings.editor.highlight_changes;
-    for line in 0..stc.get_line_count() {
+    let top = scintilla::first_visible_line(stc);
+    let first = scintilla::doc_line_from_visible(stc, top).clamp(0, count - 1);
+    let last = scintilla::doc_line_from_visible(stc, top + scintilla::lines_on_screen(stc) + 1)
+        .clamp(first, count - 1);
+    let key = stc.handle_ptr() as usize;
+    let covered = NUMBERED.with(|m| {
+        m.borrow()
+            .get(&key)
+            .is_some_and(|(start, end)| *start <= first && last < *end)
+    });
+    if covered {
+        return;
+    }
+    let start = (first - NUMBER_PAD).max(0);
+    let end = last.saturating_add(1 + NUMBER_PAD).min(count);
+    let highlight = settings_for(stc).editor.highlight_changes;
+    for line in start..end {
         let style = match line_change(stc, line) {
             LineChange::Modified if highlight => STYLE_MARGIN_MODIFIED,
             LineChange::Saved if highlight => STYLE_MARGIN_SAVED,
             _ => STYLE_MARGIN,
         };
-        scintilla::margin_set_text(stc, line, &(line + 1).to_string());
-        scintilla::margin_set_style(stc, line, style);
+        // 違うときだけ付け直す。マージンを書き換えると Scintilla はその行を描き直す。変更の後始末は
+        // 描画の途中 (UpdateUI 通知) で走るので、同じ内容を書くだけでも描画が最初からやり直しになる
+        let label = (line + 1).to_string();
+        if !scintilla::margin_text_is(stc, line, &label) {
+            scintilla::margin_set_text(stc, line, &label);
+        }
+        if scintilla::margin_style(stc, line) != style {
+            scintilla::margin_set_style(stc, line, style);
+        }
     }
+    NUMBERED.with(|m| m.borrow_mut().insert(key, (start, end)));
 }
 
 /// 大きなファイル向けの表示に切り替える: 行番号は Scintilla 自身の Number マージンで描く
@@ -611,8 +714,17 @@ impl ChangeTracker {
         self.len = text.len();
     }
 
-    /// 編集後の全文を渡し、変わった行にマーカーを付ける
-    pub fn update(&mut self, stc: &StyledTextCtrl, text: &str) {
+    /// 編集後の全文を渡し、変わった行にマーカーを付ける。`caret_pos` と `caret_line` は、変更の通知が
+    /// 来たとき (何度も来たなら最初) のキャレットの位置と行。`single` は、前に呼んでからの変化が
+    /// 1 回の挿入か 1 回の削除だけのとき true
+    pub fn update(
+        &mut self,
+        stc: &StyledTextCtrl,
+        text: &str,
+        caret_pos: i32,
+        caret_line: i32,
+        single: bool,
+    ) {
         let new = line_hashes(text);
         if hash_of(text) == self.original {
             stc.marker_delete_all(MARKER_MODIFIED);
@@ -624,15 +736,20 @@ impl ChangeTracker {
             // 中身の変わらない通知 (念のため)。何も付けない
             return;
         }
-        let caret_pos = scintilla::offset(stc.get_current_pos());
+        let caret_pos = scintilla::offset(caret_pos);
+        let caret_line = scintilla::offset(caret_line);
         let grown = text.len().saturating_sub(self.len);
-        let (first, last) = if grown > 0 && inserted_at(&self.lines, &new, text, caret_pos, grown) {
-            inserted_range(text, caret_pos, grown)
+        let lines: Vec<usize> = if !single {
+            // すべて置換・複数行の字下げ・それらを元に戻す操作など: あちこちが変わっている
+            changed_lines(&self.lines, &new)
+        } else if grown > 0 && inserted_at(&self.lines, &new, text, caret_pos, grown) {
+            let (first, last) = inserted_range(text, caret_pos, grown);
+            (first..last).collect()
         } else {
-            let caret_line = scintilla::offset(stc.get_current_line());
-            changed_range(&self.lines, &new, caret_line)
+            let (first, last) = changed_range(&self.lines, &new, caret_line);
+            (first..last).collect()
         };
-        for line in first..last {
+        for line in lines {
             let line = scintilla::pos(line);
             if !is_modified(stc, line) {
                 stc.marker_add(line, MARKER_MODIFIED);
@@ -742,6 +859,79 @@ fn line_hash(line: &str) -> u64 {
     hash_of(line.strip_suffix('\r').unwrap_or(line))
 }
 
+/// 何回もの挿入・削除をまとめて見たときの、変わった行 (新しい行番号)。旧→新の行のハッシュを比べる。
+///
+/// [`changed_range`] のように「最初に変わった行から最後に変わった行まで」とすると、文書のあちこちを
+/// 置き換えたとき (すべて置換) に、間の変わっていない行にまで印が付く。
+/// - 行数が同じなら、同じ番号の行どうしを比べる (行の中だけの置換はこれで済む)
+/// - 行数が違うなら、前から順に突き合わせる: 新しい行が旧側の少し先にあれば、間の旧い行は消えたとみなして
+///   つなぎ目のその行に印を付ける。無ければ、新しくできた行か書き換えた行
+fn changed_lines(old: &[u64], new: &[u64]) -> Vec<usize> {
+    /// 突き合わせるときに先を探す行数
+    const LOOKAHEAD: usize = 256;
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let rest = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(rest)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_mid = &old[prefix..old.len() - suffix];
+    let new_mid = &new[prefix..new.len() - suffix];
+    if new_mid.is_empty() {
+        // 行が減っただけ: つなぎ目の行
+        return if old_mid.is_empty() {
+            Vec::new()
+        } else {
+            vec![prefix.min(new.len().saturating_sub(1))]
+        };
+    }
+    if old_mid.len() == new_mid.len() {
+        return std::iter::zip(old_mid, new_mid)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| prefix + i)
+            .collect();
+    }
+    let mut out = Vec::new();
+    // 旧側の、まだ突き合わせていない先頭
+    let mut j = 0;
+    for (i, line) in new_mid.iter().enumerate() {
+        let ahead = old_mid[j.min(old_mid.len())..]
+            .iter()
+            .take(LOOKAHEAD)
+            .position(|o| o == line);
+        match ahead {
+            // 旧側にそのままある行。間の行が消えていれば、ここがつなぎ目
+            Some(skipped) => {
+                if skipped > 0 {
+                    out.push(prefix + i);
+                }
+                j += skipped + 1;
+            }
+            // 新しくできた行か、書き換えた行。旧側の先頭の行がこの先の新側に無ければ、それが書き換える前の
+            // 行 (か消えた行) なので、突き合わせ済みにする
+            None => {
+                out.push(prefix + i);
+                let gone = old_mid
+                    .get(j)
+                    .is_some_and(|o| !new_mid[i + 1..].iter().take(LOOKAHEAD).any(|n| n == o));
+                if gone {
+                    j += 1;
+                }
+            }
+        }
+    }
+    // 旧側の残りは末尾で消えた行: つなぎ目は最後の行
+    let last = prefix + new_mid.len() - 1;
+    if j < old_mid.len() && out.last() != Some(&last) {
+        out.push(last);
+    }
+    out
+}
+
 /// 旧→新で変わった行の範囲 [first, last) を新しい行番号で返す。
 /// 行が減っただけのときはつなぎ目の 1 行を返す。
 ///
@@ -798,6 +988,36 @@ mod tests {
 
     fn h(lines: &[&str]) -> Vec<u64> {
         lines.iter().map(|l| hash_of(*l)).collect()
+    }
+
+    #[test]
+    fn scattered_changes_mark_only_the_changed_lines() {
+        // すべて置換: 行数は同じで、あちこちの行が変わる。間の行には印を付けない
+        let old = h(&["a", "x", "b", "x", "c", "x"]);
+        let new = h(&["a", "y", "b", "y", "c", "y"]);
+        assert_eq!(changed_lines(&old, &new), vec![1, 3, 5]);
+        assert_eq!(changed_lines(&old, &old), Vec::<usize>::new());
+        // 行が増える置換 (1 行を 2 行に): 新しくできた行だけ
+        let new = h(&["a", "y", "z", "b", "y", "z", "c", "x"]);
+        assert_eq!(changed_lines(&old, &new), vec![1, 2, 4, 5]);
+        // 行が減る置換 (あちこちの行を消す): つなぎ目の行 (消えた行に挟まれた行)
+        let old = h(&["a", "x", "b", "x", "c", "d"]);
+        let new = h(&["a", "b", "c", "d"]);
+        assert_eq!(changed_lines(&old, &new), vec![1]);
+        let old = h(&["a", "x", "b", "c", "x", "d", "e"]);
+        let new = h(&["a", "b", "c", "d", "e"]);
+        assert_eq!(changed_lines(&old, &new), vec![1, 2]);
+        // 書き換えと挿入が混ざる
+        let old = h(&["a", "b", "c", "d", "e"]);
+        let new = h(&["a", "B", "c", "new", "d", "e2"]);
+        assert_eq!(changed_lines(&old, &new), vec![1, 3, 5]);
+        // 末尾の行を消しただけ
+        let old = h(&["a", "b", "c"]);
+        let new = h(&["a"]);
+        assert_eq!(changed_lines(&old, &new), vec![0]);
+        // 先頭に足しただけ
+        let new = h(&["n1", "n2", "a", "b", "c"]);
+        assert_eq!(changed_lines(&old, &new), vec![0, 1]);
     }
 
     #[test]
@@ -956,45 +1176,24 @@ pub fn restyle(stc: &StyledTextCtrl, text: &str, filetype: FileType) {
         stc.set_styling(scintilla::pos(text.len()), 0);
         return;
     }
-    let root = typst_syntax::parse(text);
-    let mut runs: Vec<(usize, i32)> = Vec::new();
-    collect_runs(&LinkedNode::new(&root), 0, &mut runs);
-
-    stc.start_styling(0);
-    for (len, style) in runs {
-        stc.set_styling(scintilla::pos(len), style);
-    }
+    // Typst はふつう `Tab` が持つ `TypstStyler` で付ける (構文木を使い回す)。ここは全文を付けるだけ
+    crate::typstyle::TypstStyler::new(stc, text);
 }
 
-fn collect_runs(node: &LinkedNode, inherited: i32, runs: &mut Vec<(usize, i32)>) {
-    let style = highlight(node).map(style_of).unwrap_or(inherited);
-    let mut children = node.children().peekable();
-    if children.peek().is_none() {
-        let len = node.len();
-        if len == 0 {
-            return;
-        }
-        // 同じスタイルが続く場合はまとめる
-        if let Some(last) = runs.last_mut() {
-            if last.1 == style {
-                last.0 += len;
-                return;
-            }
-        }
-        runs.push((len, style));
-    } else {
-        for child in children {
-            collect_runs(&child, style, runs);
-        }
-    }
-}
-
-/// キャレット前後の括弧を探し、対応する括弧を強調する
+/// キャレット前後の括弧を探し、対応する括弧を強調する。
+///
+/// スクロールのたびにも呼ばれるので、キャレットも文書も前と同じなら何もしない: 対応する括弧は文書の
+/// 終わりまで探すことがあり (改行の無い数 MB の JSON の先頭の `{` など)、毎回探すとスクロールが重くなる
 pub fn update_brace_highlight(stc: &StyledTextCtrl) {
     fn is_brace(c: i32) -> bool {
         matches!(c, 0x28 | 0x29 | 0x5b | 0x5d | 0x7b | 0x7d) // ( ) [ ] { }
     }
     let pos = stc.get_current_pos();
+    let key = stc.handle_ptr() as usize;
+    let at = (pos, revision(stc));
+    if BRACES.with(|m| m.borrow().get(&key).is_some_and(|(_, known)| *known == at)) {
+        return;
+    }
     let brace_pos = if pos > 0 && is_brace(stc.get_char_at(pos - 1)) {
         Some(pos - 1)
     } else if is_brace(stc.get_char_at(pos)) {
@@ -1002,15 +1201,31 @@ pub fn update_brace_highlight(stc: &StyledTextCtrl) {
     } else {
         None
     };
-    match brace_pos {
+    let positions = match brace_pos {
         Some(p) => {
             let m = stc.brace_match(p);
             if m >= 0 {
                 stc.brace_highlight(p, m);
+                [p, m]
             } else {
                 stc.brace_bad_light(p);
+                [p, -1]
             }
         }
-        None => stc.brace_highlight(-1, -1),
-    }
+        None => {
+            stc.brace_highlight(-1, -1);
+            [-1, -1]
+        }
+    };
+    BRACES.with(|m| m.borrow_mut().insert(key, (positions, at)));
+}
+
+/// 対応括弧の強調を掛けてある位置 (2 つ。無ければ -1)。強調は描くときだけ掛かり、文書のスタイルには
+/// 出ないので、スタイルから文字の幅を見積もる所 (`marks.rs`) はここで確かめる
+pub fn brace_positions(stc: &StyledTextCtrl) -> [i32; 2] {
+    BRACES.with(|m| {
+        m.borrow()
+            .get(&(stc.handle_ptr() as usize))
+            .map_or([-1, -1], |(positions, _)| *positions)
+    })
 }

@@ -21,6 +21,8 @@
 //! - 記号の位置は、できるだけ Scintilla に聞かずに計算する ([`paint`] の「位置の求め方」)。位置を聞く
 //!   問い合わせは 1 回が遅く、空白 1 つごとに聞くと空白の多い文書で描画が 0.5 秒かかった。
 //!   画面の行の配置は覚えさせておく (`SCI_SETLAYOUTCACHE`)。
+//! - 求めた位置は行ごとに控えておき ([`Geometry`])、行の中身もスタイルも変わっていなければ聞き直さない。
+//!   スクロールでは同じ行を位置だけずらして描き直すので、新しく見えた行のぶんしか聞かずに済む。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -168,11 +170,275 @@ impl Widths {
     }
 }
 
-/// 描く記号 1 つ (空白・タブ・全角空白)
+/// 描く記号 1 つ (空白・タブ・全角空白)。`x` は行の先頭からの位置
+#[derive(Clone)]
 struct Mark {
     kind: u8,
     x: i32,
     width: i32,
+}
+
+/// 1 行ぶんの記号の位置の控え。位置は行の先頭の x からの相対 (横にスクロールしても変わらない)
+struct Geometry {
+    /// 行の中身・スタイル・段の数のハッシュ。違っていたら求め直す
+    key: u64,
+    /// 記号のある段ごとの (行の中の何段目か, 記号)
+    rows: Vec<(i32, Vec<Mark>)>,
+    /// 行末の位置 (改行・EOF の記号を描く所)。まだ求めていなければ None
+    end_x: Option<i32>,
+}
+
+/// 控えが使える条件 (行の中身以外で、記号の位置を変えるもの)。違っていたら控えを全部捨てる
+#[derive(Default, PartialEq)]
+struct Epoch {
+    /// 書体 ([`Widths`] の鍵と同じ)
+    font: (String, i32, i32, i32),
+    tab_px: i32,
+    /// エディタの幅と余白 (折り返す位置が決まる)
+    width: i32,
+    margins: i32,
+    left: i32,
+    right: i32,
+    /// 空白の記号を出すか (出さないときは行の中身を見ていない)
+    whitespace: bool,
+}
+
+/// 折り返した行の 1 段ぶんの控え。画面からはみ出している行と長い行は、行ごと ([`Geometry`]) ではなく
+/// 見えている段ごとに控える。段の先頭の位置は Scintilla に聞くしかなく (1 回 0.2 ms 近い)、スクロール
+/// のたびに画面の段の数だけ聞くと、それだけで 10 ms かかる
+struct RowGeometry {
+    /// 段の文書位置
+    start: i32,
+    end: i32,
+    /// 段の中身とスタイルのハッシュ
+    key: u64,
+    marks: Vec<Mark>,
+    /// 行末の位置 (行の最後の段で、改行・EOF の記号を描くときだけ)
+    end_x: Option<i32>,
+}
+
+/// エディタ 1 つぶんの控え
+#[derive(Default)]
+struct GeometryCache {
+    epoch: Epoch,
+    /// 文書の行番号ごと
+    lines: HashMap<i32, Geometry>,
+    /// (文書の行番号, 行の中の何段目か) ごと。文書が変わったら全部捨てる (段の区切りが変わる)
+    rows: HashMap<(i32, i32), RowGeometry>,
+    /// `rows` を作ったときの文書の版 (`editor::revision`)
+    revision: u64,
+}
+
+/// 控えておく行数の上限 (超えたら捨てて作り直す)
+const MAX_CACHED_LINES: usize = 4096;
+
+thread_local! {
+    /// エディタごとの記号の位置の控え
+    static GEOMETRY: RefCell<HashMap<usize, GeometryCache>> = RefCell::new(HashMap::new());
+}
+
+/// エディタを捨てるときに呼ぶ (控えを消す)
+pub fn forget(stc: &StyledTextCtrl) {
+    GEOMETRY.with(|g| g.borrow_mut().remove(&(stc.handle_ptr() as usize)));
+}
+
+/// 記号を出す文字
+const MARKED: [char; 3] = [' ', '\t', '\u{3000}'];
+
+/// これより長い行 (バイト数) は、全体を読まずに、画面に見えている部分だけを見る ([`paint`])
+const LONG_LINE: usize = 8192;
+
+/// 位置を求める行 ([`measure_line`])
+#[derive(Clone, Copy)]
+struct Line {
+    /// 行末の文書位置
+    end: i32,
+    /// 行の先頭の x
+    x0: i32,
+    tab_px: i32,
+    /// 半角 1 文字の幅
+    cell: i32,
+    key: u64,
+    /// 行末の位置も要るか
+    need_end: bool,
+}
+
+/// 位置を求める区間。ふつうは画面の 1 段 (折り返していない行は 1 行ぶん)。長い行を折り返さずに
+/// 出しているときは、その行のうち画面に見えている部分
+struct Segment<'a> {
+    /// 行の中の何段目か
+    row: i32,
+    /// 区間の文書位置
+    start: i32,
+    end: i32,
+    text: &'a str,
+    /// 段の先頭からこの区間の先頭までの幅 (段の先頭から始まるなら 0)
+    lead: i32,
+}
+
+/// 段 `from` から `to` までの先頭の位置 (`to` が段の数なら、最後は行末)。段の先頭は画面の上の位置から
+/// 求めるので、画面に出ている段 (とそのすぐ下) にだけ使うこと
+#[allow(clippy::too_many_arguments)]
+fn row_bounds(
+    stc: &StyledTextCtrl,
+    start: i32,
+    end: i32,
+    x0: i32,
+    top: i32,
+    row_height: i32,
+    rows: i32,
+    from: i32,
+    to: i32,
+) -> Vec<i32> {
+    let mut bounds: Vec<i32> = Vec::with_capacity((to - from + 1).max(1) as usize);
+    for k in from..=to {
+        let pos = if k <= 0 {
+            start
+        } else if k >= rows {
+            end
+        } else {
+            scintilla::position_from_point(stc, x0, top + k * row_height + row_height / 2)
+        };
+        let floor = bounds.last().copied().unwrap_or(start);
+        bounds.push(pos.clamp(floor, end.max(floor)));
+    }
+    bounds
+}
+
+/// `text` (文書位置 `text_start` から) を、段の先頭の位置 `bounds` で区切る。最初の区切りが段 `first_row`
+fn segments_of<'a>(
+    text: &'a str,
+    text_start: i32,
+    bounds: &[i32],
+    first_row: i32,
+) -> Vec<Segment<'a>> {
+    bounds
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| Segment {
+            row: first_row + i as i32,
+            start: pair[0],
+            end: pair[1],
+            text: text
+                .get((pair[0] - text_start) as usize..(pair[1] - text_start) as usize)
+                .unwrap_or(""),
+            lead: 0,
+        })
+        .collect()
+}
+
+/// 1 行の記号の位置を求める (Scintilla に文字の位置を聞くのはここだけ)。
+///
+/// - 空白・タブの x は、段の先頭から文字の幅を足して求める ([`layout_segment`])
+/// - 足した結果が合っているかを、段ごとに 1 か所だけ Scintilla に聞いて確かめる。合わなければ
+///   (太字などで幅の違うスタイルが混ざっている、文字が合成されている、など) その段は空白の並びごとに
+///   位置を聞く
+fn measure_line(
+    stc: &StyledTextCtrl,
+    widths: &mut Widths,
+    style_widths: &mut HashMap<(i32, char), i32>,
+    line: &Line,
+    segments: &[Segment],
+) -> Geometry {
+    let (end, x0) = (line.end, line.x0);
+    let mut geometry = Geometry {
+        key: line.key,
+        rows: Vec::new(),
+        end_x: None,
+    };
+    // 行の先頭からの幅 (タブ位置は行の先頭から数える)
+    let mut cum = segments.first().map_or(0, |seg| seg.lead);
+    for seg in segments {
+        let (seg_start, seg_end, lead) = (seg.start, seg.end, seg.lead);
+        let last = seg_end >= end;
+        let seg_text = seg.text;
+        if !seg_text.contains(MARKED) {
+            // 記号の無い段: 次の段のタブ位置のために幅だけ進めることはしない (タブが出てきたら
+            // 計算が合わず、その段は聞き直しになるだけ)
+            continue;
+        }
+        let (mut marks, after_last, to_end) =
+            layout_segment(stc, widths, seg_text, &mut cum, line.tab_px);
+        for mark in &mut marks {
+            mark.x += lead;
+        }
+        let after_last = after_last + lead;
+        // 計算が合っているか 1 か所で確かめる: 段の終わりまで分かっていて最後の段ならそこ
+        // (改行の記号の位置にも使う)、そうでなければ最後の記号の直後
+        let ok = match to_end {
+            Some(width) if last => {
+                let actual = scintilla::point_x_from_position(stc, end);
+                geometry.end_x = Some(actual - x0);
+                actual == x0 + lead + width
+            }
+            _ => {
+                let last_mark = seg_text.rfind(MARKED).unwrap_or(0);
+                let len = seg_text[last_mark..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                let pos = seg_start + scintilla::pos(last_mark + len);
+                if pos >= seg_end && !last {
+                    // 段の終わりの位置は次の段の先頭として返るので、最後の記号の頭で確かめる
+                    let width = marks.last().map_or(0, |mark| mark.width);
+                    scintilla::point_x_from_position(stc, seg_start + scintilla::pos(last_mark))
+                        == x0 + after_last - width
+                } else {
+                    scintilla::point_x_from_position(stc, pos) == x0 + after_last
+                }
+            }
+        };
+        if ok {
+            // 2 段目から先の段の終わりにあるタブ: 幅は次のタブ位置までだが、行の先頭からの幅が
+            // 分からないので計算できず、聞くこともできない (次の文字は次の段の先頭として返る)。
+            // 計算が合わなかったとき (下) と同じく、半角 1 つぶんにする。こうしておかないと、同じ行が、
+            // 全体が見えているときと一部だけ見えているときで違う絵になる (求め方が違うので)。
+            // 1 段目は行の先頭から数えているので、計算した幅が正しい
+            if seg.row > 0 && !last && seg_text.ends_with('\t') {
+                if let Some(mark) = marks.last_mut() {
+                    mark.width = line.cell;
+                }
+            }
+            geometry.rows.push((seg.row, marks));
+            continue;
+        }
+        // 計算が合わなかった段: 空白の並びごとに先頭の位置を聞き、並びの中は幅を足していく
+        let mut marks = Vec::new();
+        let mut next_x: Option<i32> = None;
+        for (i, c) in seg_text.char_indices() {
+            if !MARKED.contains(&c) {
+                next_x = None;
+                continue;
+            }
+            let pos = seg_start + i as i32;
+            let x = next_x.unwrap_or_else(|| scintilla::point_x_from_position(stc, pos));
+            let after = pos + c.len_utf8() as i32;
+            let width = if c == '\t' {
+                // タブの幅は位置で決まるので、次の文字の位置を聞く (段の終わりなら半角 1 つぶん)
+                if after < seg_end || last {
+                    (scintilla::point_x_from_position(stc, after) - x).max(1)
+                } else {
+                    line.cell
+                }
+            } else {
+                let style = scintilla::style_at(stc, pos);
+                *style_widths.entry((style, c)).or_insert_with(|| {
+                    scintilla::text_width(stc, style, c.encode_utf8(&mut [0; 4]))
+                })
+            };
+            marks.push(Mark {
+                kind: if c == '\u{3000}' { b'w' } else { c as u8 },
+                x: x - x0,
+                width,
+            });
+            next_x = Some(x + width);
+        }
+        geometry.rows.push((seg.row, marks));
+    }
+    if line.need_end && geometry.end_x.is_none() {
+        geometry.end_x = Some(scintilla::point_x_from_position(stc, end) - x0);
+    }
+    geometry
 }
 
 /// 画面の 1 段 (折り返していない行は 1 行ぶん、折り返した行はその中の 1 段) の記号の位置を、
@@ -247,7 +513,13 @@ fn layout_segment(
 ///   スタイルで 1 文字ずつ測って控えておく (同じ文字は 1 回だけ)
 /// - 足した結果が合っているかを、段ごとに 1 か所だけ Scintilla に聞いて確かめる。合わなければ
 ///   (太字などで幅の違うスタイルが混ざっている、文字が合成されている、など) その段は空白の並びごとに
-///   位置を聞く
+///   位置を聞く ([`measure_line`])
+/// - 求めた位置は行ごとに控えておく ([`Geometry`])。行の中身・スタイル・段の数が同じで、エディタの幅や
+///   書体も同じなら ([`Epoch`])、次に描くときは聞かずに控えを使う。スクロールでは、新しく見えた行の
+///   ぶんしか聞かない
+/// - 画面からはみ出している行と長い行 ([`LONG_LINE`] 超) は、見えている部分だけを読んで求める (控えは
+///   使わない)。折り返した行は見えている段だけ、折り返していない行は見えている桁だけ。1 行が何 MB も
+///   ある文書 (改行の無い JSON など) で、描くたびに行の全体を読んだり、何万段ぶんの先頭を聞いたりしない
 pub fn paint(
     stc: &StyledTextCtrl,
     settings: &Settings,
@@ -325,6 +597,32 @@ pub fn paint(
     // スタイルごとの空白の幅 (計算が合わなかった段で使う)
     let mut style_widths: HashMap<(i32, char), i32> = HashMap::new();
 
+    // 位置の控え。エディタの幅や書体が変わっていたら捨てる
+    let editor_key = stc.handle_ptr() as usize;
+    let mut cache = GEOMETRY
+        .with(|g| g.borrow_mut().remove(&editor_key))
+        .unwrap_or_default();
+    let epoch = Epoch {
+        font: widths.key.clone(),
+        tab_px,
+        width: size.width,
+        margins,
+        left: scintilla::margin_left(stc),
+        right: scintilla::margin_right(stc),
+        whitespace: e.show_whitespace,
+    };
+    let revision = crate::editor::revision(stc);
+    if cache.epoch != epoch || cache.lines.len() > MAX_CACHED_LINES {
+        cache.lines.clear();
+        cache.rows.clear();
+        cache.epoch = epoch;
+    }
+    if cache.revision != revision || cache.rows.len() > MAX_CACHED_LINES {
+        cache.rows.clear();
+        cache.revision = revision;
+    }
+    let braces = crate::editor::brace_positions(stc);
+
     let mut row = scintilla::visible_from_doc_line(stc, from);
     for line in from..=to {
         // 行の上端と段の数は、画面の何段目かから計算する (聞くと遅い)
@@ -344,152 +642,270 @@ pub fn paint(
                 Some(_) => e.show_eol,
                 None => e.show_eof,
             };
-        let bytes = if e.show_whitespace && end > start {
-            let mut bytes = scintilla::line_bytes(stc, line);
-            bytes.truncate((end - start) as usize);
-            bytes
-        } else {
-            Vec::new()
-        };
-        let text = std::str::from_utf8(&bytes).unwrap_or("");
-        let has_marks = text.contains([' ', '\t', '\u{3000}']);
-        if !has_marks && !draw_end {
+        // 描き直す範囲と画面の両方に掛かっている段 (k0 以上 k1 未満)
+        let k0 = ((update_top.max(0) - line_top).max(0) / row_height).min(rows);
+        let k1 = ((update_bottom.min(size.height) - line_top + row_height - 1) / row_height)
+            .clamp(k0, rows);
+        if k0 >= k1 {
             continue;
         }
-
-        // 段の先頭の位置 (折り返していなければ行の先頭だけ)
-        let mut starts = vec![start];
-        if rows > 1 && has_marks {
-            let x = origin_x(start);
-            for k in 1..rows {
-                let y = line_top + k * row_height + row_height / 2;
-                let pos = scintilla::position_from_point(stc, x, y);
-                starts.push(pos.clamp(*starts.last().unwrap_or(&start), end));
-            }
-        }
-
-        let mut cum = 0;
-        let mut end_x = None;
-        for (k, seg_start) in starts.iter().copied().enumerate() {
-            let seg_end = starts.get(k + 1).copied().unwrap_or(end);
-            let last = k + 1 == starts.len();
-            let y = line_top + k as i32 * row_height + extra_top;
-            let seg = text
-                .get((seg_start - start) as usize..(seg_end - start) as usize)
-                .unwrap_or("");
-            if !seg.contains([' ', '\t', '\u{3000}']) {
-                // 記号の無い段: 次の段のタブ位置のために幅だけ進めることはしない (タブが出てきたら
-                // 計算が合わず、その段は聞き直しになるだけ)
+        // 行末 (改行・EOF の記号) が描き直す範囲にあるか
+        let end_visible = draw_end && k1 == rows;
+        // 控えを使うのは、行の全体が画面に収まっていて (段の先頭は画面の上の位置から求める)、
+        // 長すぎない行だけ。それ以外は見えている部分だけを毎回求める
+        let whole = line_top >= 0
+            && line_top + rows * row_height <= size.height
+            && (end - start) as usize <= LONG_LINE;
+        let measured;
+        let mut uncache = false;
+        let (x0, geometry): (i32, &Geometry) = if whole {
+            // 行の中身とスタイル (1 文字ごとに、文字のバイト・スタイルのバイトの順)。控えの鍵にもする
+            let styled = scintilla::styled_text(stc, start, end);
+            let bytes: Vec<u8> = if e.show_whitespace {
+                styled.iter().step_by(2).copied().collect()
+            } else {
+                Vec::new()
+            };
+            let text = std::str::from_utf8(&bytes).unwrap_or("");
+            if !text.contains(MARKED) && !draw_end {
                 continue;
             }
             let x0 = origin_x(start);
-            let (marks, after_last, to_end) =
-                layout_segment(stc, &mut widths, seg, &mut cum, tab_px);
-            // 計算が合っているか 1 か所で確かめる: 段の終わりまで分かっていて最後の段ならそこ
-            // (改行の記号の位置にも使う)、そうでなければ最後の記号の直後
-            let ok = match to_end {
-                Some(width) if last => {
-                    let actual = scintilla::point_x_from_position(stc, end);
-                    end_x = Some(actual);
-                    actual == x0 + width
-                }
-                _ => {
-                    let last_mark = seg.rfind([' ', '\t', '\u{3000}']).unwrap_or(0);
-                    let len = seg[last_mark..].chars().next().map_or(1, char::len_utf8);
-                    let pos = seg_start + scintilla::pos(last_mark + len);
-                    if pos >= seg_end && !last {
-                        // 段の終わりの位置は次の段の先頭として返るので、最後の記号の頭で確かめる
-                        let width = marks.last().map_or(0, |mark| mark.width);
-                        scintilla::point_x_from_position(stc, seg_start + scintilla::pos(last_mark))
-                            == x0 + after_last - width
-                    } else {
-                        scintilla::point_x_from_position(stc, pos) == x0 + after_last
-                    }
-                }
-            };
-            pen(colours.mark, 1);
-            if ok {
-                for mark in &marks {
-                    draw_mark(
-                        dc,
-                        &m,
-                        &pen,
-                        colours.mark,
-                        mark.kind,
-                        x0 + mark.x,
-                        y,
-                        mark.width,
-                        height,
-                    );
-                }
-                continue;
+            let key = crate::editor::hash_of(&(styled.as_slice(), rows));
+            // 対応括弧の強調が掛かっている行は控えない (強調は描くときだけ太字になり、スタイルには出ない)
+            let plain = !braces.iter().any(|pos| (start..=end).contains(pos));
+            let known = plain
+                && cache
+                    .lines
+                    .get(&line)
+                    .is_some_and(|g| g.key == key && (!draw_end || g.end_x.is_some()));
+            if !known {
+                let segments = if text.contains(MARKED) {
+                    let bounds =
+                        row_bounds(stc, start, end, x0, line_top, row_height, rows, 0, rows);
+                    segments_of(text, start, &bounds, 0)
+                } else {
+                    Vec::new()
+                };
+                let geometry = measure_line(
+                    stc,
+                    &mut widths,
+                    &mut style_widths,
+                    &Line {
+                        end,
+                        x0,
+                        tab_px,
+                        cell: m.cell,
+                        key,
+                        need_end: draw_end,
+                    },
+                    &segments,
+                );
+                cache.lines.insert(line, geometry);
             }
-            // 計算が合わなかった段: 空白の並びごとに先頭の位置を聞き、並びの中は幅を足していく
-            let mut next_x: Option<i32> = None;
-            let mut chars = seg.char_indices().peekable();
-            while let Some((i, c)) = chars.next() {
-                if !matches!(c, ' ' | '\t' | '\u{3000}') {
-                    next_x = None;
+            uncache = !plain;
+            let Some(geometry) = cache.lines.get(&line) else {
+                continue;
+            };
+            (x0, geometry)
+        } else {
+            let x0 = origin_x(start);
+            let target = Line {
+                end,
+                x0,
+                tab_px,
+                cell: m.cell,
+                key: 0,
+                need_end: end_visible,
+            };
+            if !e.show_whitespace {
+                if !end_visible {
                     continue;
                 }
-                let pos = seg_start + i as i32;
-                let x = next_x.unwrap_or_else(|| scintilla::point_x_from_position(stc, pos));
-                let after = pos + c.len_utf8() as i32;
-                let width = if c == '\t' {
-                    // タブの幅は位置で決まるので、次の文字の位置を聞く (段の終わりなら半角 1 つぶん)
-                    if after < seg_end || last {
-                        (scintilla::point_x_from_position(stc, after) - x).max(1)
-                    } else {
-                        m.cell
-                    }
+                measured = measure_line(stc, &mut widths, &mut style_widths, &target, &[]);
+            } else if rows == 1 {
+                // 折り返していない行: 見えている桁だけ (記号が端で切れないよう、前後に少し広げる)
+                let y = line_top + row_height / 2;
+                let left = (scintilla::position_from_point(stc, margins, y) - 8).max(start);
+                let right = (scintilla::position_from_point(stc, size.width, y) + 8).min(end);
+                let bytes: Vec<u8> = scintilla::styled_text(stc, left, right.max(left))
+                    .iter()
+                    .step_by(2)
+                    .copied()
+                    .collect();
+                // 広げた端が文字の途中なら、文字の境目まで縮める
+                let skip = if left > start {
+                    bytes.iter().take_while(|b| (**b & 0xC0) == 0x80).count()
                 } else {
-                    let style = scintilla::style_at(stc, pos);
-                    *style_widths.entry((style, c)).or_insert_with(|| {
-                        scintilla::text_width(stc, style, c.encode_utf8(&mut [0; 4]))
-                    })
+                    0
                 };
+                let text = match std::str::from_utf8(&bytes[skip..]) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        std::str::from_utf8(&bytes[skip..skip + error.valid_up_to()]).unwrap_or("")
+                    }
+                };
+                if !text.contains(MARKED) && !end_visible {
+                    continue;
+                }
+                let seg_start = left + scintilla::pos(skip);
+                let lead = if seg_start > start {
+                    scintilla::point_x_from_position(stc, seg_start) - x0
+                } else {
+                    0
+                };
+                let segment = Segment {
+                    row: 0,
+                    start: seg_start,
+                    end: seg_start + scintilla::pos(text.len()),
+                    text,
+                    lead,
+                };
+                measured = measure_line(stc, &mut widths, &mut style_widths, &target, &[segment]);
+            } else {
+                // 折り返した行: 見えている段だけ。段の先頭の位置は、控えてあればそれを使う
+                // (前の段の終わりでもある)
+                let mut bounds: Vec<i32> = Vec::with_capacity((k1 - k0 + 1) as usize);
+                for k in k0..=k1 {
+                    let pos = if k <= 0 {
+                        start
+                    } else if k >= rows {
+                        end
+                    } else if let Some(row) = cache.rows.get(&(line, k)) {
+                        row.start
+                    } else if let Some(row) = cache.rows.get(&(line, k - 1)) {
+                        row.end
+                    } else {
+                        let y = line_top + k * row_height + row_height / 2;
+                        scintilla::position_from_point(stc, x0, y)
+                    };
+                    let floor = bounds.last().copied().unwrap_or(start);
+                    bounds.push(pos.clamp(floor, end.max(floor)));
+                }
+                let from_pos = bounds[0];
+                let styled = scintilla::styled_text(stc, from_pos, bounds[bounds.len() - 1]);
+                let mut geometry = Geometry {
+                    key: 0,
+                    rows: Vec::new(),
+                    end_x: None,
+                };
+                for (i, pair) in bounds.windows(2).enumerate() {
+                    let k = k0 + i as i32;
+                    let (a, b) = (pair[0], pair[1]);
+                    let part = styled
+                        .get(((a - from_pos) * 2) as usize..((b - from_pos) * 2) as usize)
+                        .unwrap_or(&[]);
+                    let key = crate::editor::hash_of(&part);
+                    let need_end = end_visible && k == rows - 1;
+                    // 対応括弧の強調が掛かっている段は控えない
+                    let plain = !braces.iter().any(|pos| (a..=b).contains(pos));
+                    let known = plain
+                        && cache.rows.get(&(line, k)).is_some_and(|row| {
+                            row.start == a
+                                && row.end == b
+                                && row.key == key
+                                && (!need_end || row.end_x.is_some())
+                        });
+                    if !known {
+                        let bytes: Vec<u8> = part.iter().step_by(2).copied().collect();
+                        let segment = Segment {
+                            row: k,
+                            start: a,
+                            end: b,
+                            text: std::str::from_utf8(&bytes).unwrap_or(""),
+                            lead: 0,
+                        };
+                        let row = measure_line(
+                            stc,
+                            &mut widths,
+                            &mut style_widths,
+                            &Line { need_end, ..target },
+                            &[segment],
+                        );
+                        cache.rows.insert(
+                            (line, k),
+                            RowGeometry {
+                                start: a,
+                                end: b,
+                                key,
+                                marks: row.rows.into_iter().next().map_or(Vec::new(), |r| r.1),
+                                end_x: row.end_x,
+                            },
+                        );
+                    }
+                    if let Some(row) = cache.rows.get(&(line, k)) {
+                        if !row.marks.is_empty() {
+                            geometry.rows.push((k, row.marks.clone()));
+                        }
+                        if need_end {
+                            geometry.end_x = row.end_x;
+                        }
+                    }
+                    if !plain {
+                        cache.rows.remove(&(line, k));
+                    }
+                }
+                measured = geometry;
+            }
+            (x0, &measured)
+        };
+
+        pen(colours.mark, 1);
+        for (k, marks) in &geometry.rows {
+            // 描き直す範囲に無い段は、前に描いた記号がそのまま残っている
+            if *k < k0 || *k >= k1 {
+                continue;
+            }
+            let y = line_top + k * row_height + extra_top;
+            for mark in marks {
+                let x = x0 + mark.x;
+                // 横にスクロールして見えなくなっている記号
+                if x + mark.width < margins || x > size.width {
+                    continue;
+                }
                 draw_mark(
                     dc,
                     &m,
                     &pen,
                     colours.mark,
-                    if c == '\u{3000}' { b'w' } else { c as u8 },
+                    mark.kind,
                     x,
                     y,
-                    width,
+                    mark.width,
                     height,
                 );
-                next_x = Some(x + width);
             }
         }
-
-        if !draw_end {
-            continue;
+        if end_visible {
+            // 改行と EOF は行末のすぐ後ろ (折り返した行は最後の段)
+            let x = x0 + geometry.end_x.unwrap_or(0);
+            let y = line_top + (rows - 1) * row_height + extra_top;
+            match eol {
+                Some(eol) => {
+                    // 設定と違う改行は色で強調する。線は同じ細さ: 太いペンは線の左右どちらかに寄って
+                    // 描かれるので、矢印が左右対称にならない。矢印は太さ 1 のペンで塗って描く (fill)
+                    let colour = if eol == base {
+                        colours.mark
+                    } else {
+                        different_colour(eol)
+                    };
+                    pen(colour, 1);
+                    draw_line_ending(dc, &m, eol, x + m.thin, y, height);
+                }
+                None => {
+                    draw_eof(dc, stc, settings, &m, x, y, height);
+                    // draw_eof はペンを替える
+                    current_pen.set((u32::MAX, 0));
+                }
+            }
         }
-        // 改行と EOF は行末のすぐ後ろ (折り返した行は最後の段)
-        let x = end_x.unwrap_or_else(|| scintilla::point_x_from_position(stc, end));
-        let y = line_top + (rows - 1) * row_height + extra_top;
-        match eol {
-            Some(eol) => {
-                // 設定と違う改行は色で強調する。線は同じ細さ: 太いペンは線の左右どちらかに寄って
-                // 描かれるので、矢印が左右対称にならない。矢印は太さ 1 のペンで塗って描く (fill)
-                let colour = if eol == base {
-                    colours.mark
-                } else {
-                    different_colour(eol)
-                };
-                pen(colour, 1);
-                draw_line_ending(dc, &m, eol, x + m.thin, y, height);
-            }
-            None => {
-                draw_eof(dc, stc, settings, &m, x, y, height);
-                // draw_eof はペンを替える
-                current_pen.set((u32::MAX, 0));
-            }
+        if uncache {
+            cache.lines.remove(&line);
         }
     }
     dc.destroy_clipping_region();
     WIDTHS.set(widths);
+    GEOMETRY.with(|g| g.borrow_mut().insert(editor_key, cache));
 }
 
 /// 空白・タブ・全角空白の記号を 1 つ描く。半角空白は太さ 1 のペンで塗る (fill)。タブと全角空白は線の太さ
@@ -511,6 +927,9 @@ fn draw_mark(
             draw_space(dc, m.thin, x, y, width, height);
         }
         b'\t' => {
+            // 下に、タブの幅いっぱいの受け皿 (半角空白と同じ形)。どこまでがタブかが分かる
+            pen(colour, 1);
+            draw_space(dc, m.thin, x, y, width, height);
             pen(colour, m.thin);
             draw_tab(dc, m, x, y, width, height);
         }
@@ -539,7 +958,8 @@ fn fill(dc: &PaintDc, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
-/// 半角空白: 文字の下の方に受け皿の形 (両端が少し立った下線)。`t` は線の太さ
+/// 半角空白: 文字の下の方に受け皿の形 (両端が少し立った下線)。`t` は線の太さ。
+/// タブの下にも、タブの幅 (`width`) で同じものを描く
 fn draw_space(dc: &PaintDc, t: i32, x: i32, y: i32, width: i32, height: i32) {
     let left = x + t;
     let w = width - 2 * t;
@@ -570,7 +990,7 @@ fn draw_space(dc: &PaintDc, t: i32, x: i32, y: i32, width: i32, height: i32) {
 }
 
 /// タブ: 先頭に右向きの矢印 (タブの幅が広くても矢印は 1 文字半まで)。折れ線 1 本で描く:
-/// 軸 → 上の矢じり → 先へ戻る → 下の矢じり → 先へ戻る
+/// 軸 → 上の矢じり → 先へ戻る → 下の矢じり → 先へ戻る。タブの幅は下の受け皿で示す ([`draw_mark`])
 fn draw_tab(dc: &PaintDc, m: &Metrics, x: i32, y: i32, width: i32, height: i32) {
     let left = x + 1;
     let right = x + width.min(m.cell * 3 / 2).max(m.cell) - 2;

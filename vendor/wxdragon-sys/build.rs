@@ -108,6 +108,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
         }
     }
 
+    // Typball patch: keep Scintilla from re-wrapping the whole document on a caret move, and from
+    // walking a whole line of megabytes every time it paints
+    patch_scintilla_wrap(&wxwidgets_dir);
+    patch_scintilla_long_lines(&wxwidgets_dir);
+    patch_scintilla_incremental_layout(&wxwidgets_dir);
+    patch_scintilla_caret_rows(&wxwidgets_dir);
+    println!("cargo::rerun-if-changed=typball-patches");
+
     // --- 1. Generate FFI Bindings ---
     println!("info: Generating FFI bindings...");
 
@@ -1510,4 +1518,357 @@ fn ensure_webview2_sdk(wxwidgets_source_path: &std::path::Path) {
         println!("cargo:warning=Could not extract the WebView2 SDK: {e}; leaving it to CMake");
         std::fs::remove_dir_all(&sdk_dir).ok();
     }
+}
+
+// Typball patch: Scintilla (the editor inside wxStyledTextCtrl) wraps lines a little at a time while
+// the application is idle, starting from the top. But as soon as the caret lands on a line that has
+// not been wrapped yet (a click after dragging the scroll bar down, Ctrl+End, a search hit, "go to
+// line"), it wraps ALL the pending lines at once (`WrapLines(wsAll)` in `Editor::MovedCaret` and
+// `Editor::EnsureLineVisible`). With word wrap on, that froze the window for up to half a minute in
+// a 20 MB file. Placing the caret only needs the lines around it: the lines above may stay unwrapped
+// for a while, exactly as they do when the scroll bar is dragged (the idle wrapping keeps the top
+// line of the view in place while it catches up). So wrap just the neighbourhood of the caret.
+//
+// The change is applied to the downloaded wxWidgets tree (and is skipped when already there).
+fn patch_scintilla_wrap(wxwidgets_dir: &std::path::Path) {
+    const MARK: &str = "Typball patch: wrap only the pending lines";
+    const HELPER_BEFORE: &str = "void Editor::MovedCaret(SelectionPosition newPos, SelectionPosition previousPos,\n";
+    const HELPER: &str = "\
+// Typball patch: wrap only the pending lines in lineFrom..lineTo and keep the rest pending.
+// WrapLines(wsAll) wraps the whole pending range and forgets it once it gets to its end, so the
+// range is narrowed for the call and put back afterwards.
+namespace {
+template <typename WrapAll>
+bool WrapPendingAround(WrapPending &pending, Sci::Line lineFrom, Sci::Line lineTo, Sci::Line linesTotal,
+\tWrapAll wrapAll) {
+\tconst Sci::Line startSaved = pending.start;
+\tconst Sci::Line endSaved = pending.end;
+\tconst Sci::Line from = std::max(startSaved, lineFrom);
+\tconst Sci::Line to = std::min(std::min(endSaved, lineTo), linesTotal);
+\tif (from >= to)
+\t\treturn false;
+\tpending.start = from;
+\tpending.end = to;
+\tconst bool wrapped = wrapAll();
+\t// from..to is wrapped now, unless the wrapping stopped early (then pending says where)
+\tconst Sci::Line done = pending.NeedsWrap() ? pending.start : to;
+\tpending.start = (from == startSaved) ? done : startSaved;
+\tpending.end = endSaved;
+\tif (!pending.NeedsWrap())
+\t\tpending.Reset();
+\treturn wrapped;
+}
+}
+
+";
+    const CARET_OLD: &str = "\
+\t\tif (currentLine >= wrapPending.start) {
+\t\t\tif (WrapLines(WrapScope::wsAll)) {
+\t\t\t\tRedraw();
+\t\t\t}
+\t\t}
+";
+    const CARET_NEW: &str = "\
+\t\tif (currentLine >= wrapPending.start) {
+\t\t\tconst Sci::Line linesAround = LinesOnScreen() + 100;
+\t\t\tif (WrapPendingAround(wrapPending, currentLine - linesAround, currentLine + linesAround,
+\t\t\t\tpdoc->LinesTotal(), [this]() { return WrapLines(WrapScope::wsAll); })) {
+\t\t\t\tRedraw();
+\t\t\t}
+\t\t}
+";
+    const LINE_OLD: &str = "\
+\tif (lineDoc >= wrapPending.start) {
+\t\tif (WrapLines(WrapScope::wsAll)) {
+\t\t\tRedraw();
+\t\t}
+\t}
+";
+    const LINE_NEW: &str = "\
+\tif (lineDoc >= wrapPending.start) {
+\t\tconst Sci::Line linesAround = LinesOnScreen() + 100;
+\t\tif (WrapPendingAround(wrapPending, lineDoc - linesAround, lineDoc + linesAround,
+\t\t\tpdoc->LinesTotal(), [this]() { return WrapLines(WrapScope::wsAll); })) {
+\t\t\tRedraw();
+\t\t}
+\t}
+";
+
+    patch_scintilla_file(
+        wxwidgets_dir,
+        "Editor.cxx",
+        MARK,
+        "the caret-move wrapping is left as it is",
+        &[
+            (HELPER_BEFORE, &format!("{HELPER}{HELPER_BEFORE}")),
+            (CARET_OLD, CARET_NEW),
+            (LINE_OLD, LINE_NEW),
+        ],
+    );
+}
+
+// Applies `edits` (old text, new text) to a Scintilla source file in the downloaded wxWidgets tree.
+// Skipped when `mark` (a string that the new text contains) is already there. All the places or
+// none: a different Scintilla needs the patch looked at again, so the file is left alone then.
+fn patch_scintilla_file(
+    wxwidgets_dir: &std::path::Path,
+    file: &str,
+    mark: &str,
+    left_as: &str,
+    edits: &[(&str, &str)],
+) {
+    let path = wxwidgets_dir.join("src/stc/scintilla/src").join(file);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        println!("cargo::warning=Typball patch: cannot read {}", path.display());
+        return;
+    };
+    if text.contains(mark) {
+        return;
+    }
+    if edits.iter().any(|(old, _)| text.matches(old).count() != 1) {
+        println!(
+            "cargo::warning=Typball patch: {} does not look as expected; {left_as}",
+            path.display()
+        );
+        return;
+    }
+    let mut patched = text;
+    for (old, new) in edits {
+        patched = patched.replacen(old, new, 1);
+    }
+    debug_assert!(patched.contains(mark));
+    if let Err(e) = std::fs::write(&path, patched) {
+        println!("cargo::warning=Typball patch: cannot write {}: {e}", path.display());
+    }
+}
+
+// Typball patch: a line of megabytes (a JSON file without line ends, say) made every paint walk the
+// whole line, even though a screenful of it is drawn.
+//
+// - `BreakFinder` (which cuts a line into the pieces that are measured and drawn) starts at the first
+//   visible character and then backs up "to a style break". In a line that is all one style that is
+//   the start of the line. Now it backs up a bounded distance.
+// - `BreakFinder::Next` looks for the end of the run of one style before it cuts the run into pieces
+//   of about 100 bytes; in such a line that is the end of the line (2.6 MB scanned for each paint,
+//   twice: background and text). Now it looks ahead a bounded distance and takes the rest later.
+// - `EditView::DrawForeground` kept asking for pieces after it passed the right edge of the window
+//   (`DrawBackground` already stops there).
+//
+// Runs of one style shorter than 4096 bytes are cut exactly as before. Longer ones get a cut at a
+// place where the old code might not have had one (never inside a character, and not inside an ASCII
+// word unless the word is longer than 256 bytes); the pieces are positioned from the measured widths
+// either way.
+fn patch_scintilla_long_lines(wxwidgets_dir: &std::path::Path) {
+    const MARK: &str = "Typball patch: long lines";
+    const BACK_OLD: &str = "\
+\t// Now back to a style break
+\twhile ((nextBreak > lineRange.start) && (ll->styles[nextBreak] == ll->styles[nextBreak - 1])) {
+\t\tnextBreak--;
+\t}
+";
+    const BACK_NEW: &str = "\
+\t// Now back to a style break
+\t// Typball patch: long lines. Not further back than 4096..8192 bytes (in steps of 4096, so that
+\t// the pieces do not change with every step of horizontal scrolling), then to a character start.
+\tSci::Position backLimit = lineRange.start;
+\tif (encodingFamily == EncodingFamily::unicode) {
+\t\tconst Sci::Position stepBack = 4096;
+\t\tbackLimit = std::max(backLimit, static_cast<Sci::Position>((nextBreak / stepBack - 1) * stepBack));
+\t}
+\twhile ((nextBreak > backLimit) && (ll->styles[nextBreak] == ll->styles[nextBreak - 1])) {
+\t\tnextBreak--;
+\t}
+\twhile ((nextBreak > lineRange.start) && ((static_cast<unsigned char>(ll->chars[nextBreak]) & 0xC0) == 0x80)) {
+\t\tnextBreak--;
+\t}
+";
+    const SCAN_OLD: &str = "\
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t}
+\t\t\tnextBreak += charWidth;
+\t\t}
+\t\tif ((nextBreak - prev) < lengthStartSubdivision) {
+";
+    const SCAN_NEW: &str = "\
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t}
+\t\t\tnextBreak += charWidth;
+\t\t\t// Typball patch: long lines. Do not look for the end of a long run in one style (it may be
+\t\t\t// megabytes away): take about 4096 bytes now and the rest in the following calls. Do not
+\t\t\t// cut inside an ASCII word (ligatures, kerning) unless it goes on for another 256 bytes.
+\t\t\tif (((nextBreak - prev) >= 4096) && (nextBreak < lineRange.end)) {
+\t\t\t\tconst unsigned char chHere = ll->chars[nextBreak];
+\t\t\t\tconst unsigned char chBefore = ll->chars[nextBreak - 1];
+\t\t\t\tconst bool inWord = (chHere >= 'A') && (chHere < 0x80) && (chBefore >= 'A') && (chBefore < 0x80);
+\t\t\t\tif (!inWord || ((nextBreak - prev) >= 4096 + 256))
+\t\t\t\t\tbreak;
+\t\t\t}
+\t\t}
+\t\tif ((nextBreak - prev) < lengthStartSubdivision) {
+";
+    patch_scintilla_file(
+        wxwidgets_dir,
+        "PositionCache.cxx",
+        MARK,
+        "painting a very long line stays slow",
+        &[(BACK_OLD, BACK_NEW), (SCAN_OLD, SCAN_NEW)],
+    );
+
+    const FORE_OLD: &str = "\
+\t\trcSegment.right = ll->positions[ts.end()] + xStart - static_cast<XYPOSITION>(subLineStart);
+\t\t// Only try to draw if really visible - enhances performance by not calling environment to
+\t\t// draw strings that are completely past the right side of the window.
+\t\tif (rcSegment.Intersects(rcLine)) {
+";
+    const FORE_NEW: &str = "\
+\t\trcSegment.right = ll->positions[ts.end()] + xStart - static_cast<XYPOSITION>(subLineStart);
+\t\t// Typball patch: long lines. Nothing more to draw past the right edge (as in DrawBackground)
+\t\tif (rcSegment.left > rcLine.right)
+\t\t\tbreak;
+\t\t// Only try to draw if really visible - enhances performance by not calling environment to
+\t\t// draw strings that are completely past the right side of the window.
+\t\tif (rcSegment.Intersects(rcLine)) {
+";
+    patch_scintilla_file(
+        wxwidgets_dir,
+        "EditView.cxx",
+        MARK,
+        "painting a very long line stays slow",
+        &[(FORE_OLD, FORE_NEW)],
+    );
+}
+
+// Typball patch: typing into a line of megabytes took a third of a second for each character.
+// Scintilla lays a line out again from its start whenever its text changes: it measures the width
+// of every piece of the line (about 26,000 calls into GDI for 2.6 MB).
+//
+// - `EditView::LayoutLine`: for a line of 16 KB or more whose layout is still held, find what is the
+//   same at the start and at the end, measure only the part in between, and move the positions of
+//   the end along (typball-patches/scintilla-incremental-layout.inc). Shorter lines are laid out as
+//   before.
+// - `LineLayoutCache::Retrieve` threw the layout away when the line became longer than the arrays
+//   it was allocated with (which are exactly as long as the line). Now a long line gets bigger
+//   arrays and keeps its layout.
+// - `LineLayout::SetLineStart` grew its array by 20 entries at a time, copying it each time: with
+//   30,000 wrapped rows in one line, that copied 100 MB for each layout.
+fn patch_scintilla_incremental_layout(wxwidgets_dir: &std::path::Path) {
+    const MARK: &str = "Typball patch: incremental layout";
+    const CHECK_OLD: &str = "\
+\t\t\tlineLength = model.pdoc->LineEnd(line) - posLineStart;
+\t\t}
+\t\tif (lineLength == ll->numCharsInLine) {
+\t\t\t// See if chars, styles, indicators, are all the same
+";
+    let check_new = format!(
+        "\
+\t\t\tlineLength = model.pdoc->LineEnd(line) - posLineStart;
+\t\t}}
+{}\t\tif (lineLength == ll->numCharsInLine) {{
+\t\t\t// See if chars, styles, indicators, are all the same
+",
+        include_str!("typball-patches/scintilla-incremental-layout.inc").replace("\r\n", "\n")
+    );
+    patch_scintilla_file(
+        wxwidgets_dir,
+        "EditView.cxx",
+        MARK,
+        "typing into a very long line stays slow",
+        &[(CHECK_OLD, &check_new)],
+    );
+
+    const RETRIEVE_BEFORE: &str = "LineLayout *LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci::Line lineCaret, int maxChars, int styleClock_,\n";
+    const GROW: &str = "\
+// Typball patch: incremental layout. Gives a layout bigger arrays and keeps what is in them.
+namespace {
+void GrowKeepingLayout(LineLayout *ll, int maxLineLength_) {
+\tstd::unique_ptr<char[]> chars = Sci::make_unique<char[]>(maxLineLength_ + 1);
+\tstd::unique_ptr<unsigned char[]> styles = Sci::make_unique<unsigned char[]>(maxLineLength_ + 1);
+\tstd::unique_ptr<XYPOSITION[]> positions = Sci::make_unique<XYPOSITION[]>(maxLineLength_ + 1 + 1);
+\tconst size_t used = static_cast<size_t>(ll->maxLineLength) + 1;
+\tstd::copy(ll->chars.get(), ll->chars.get() + used, chars.get());
+\tstd::copy(ll->styles.get(), ll->styles.get() + used, styles.get());
+\tstd::copy(ll->positions.get(), ll->positions.get() + used + 1, positions.get());
+\tll->chars = std::move(chars);
+\tll->styles = std::move(styles);
+\tll->positions = std::move(positions);
+\tif (ll->bidiData) {
+\t\tll->bidiData->Resize(maxLineLength_);
+\t}
+\tll->maxLineLength = maxLineLength_;
+}
+}
+
+";
+    const RETRIEVE_OLD: &str = "\
+\t\t\tif (cache[pos]) {
+\t\t\t\tif ((cache[pos]->lineNumber != lineNumber) ||
+";
+    const RETRIEVE_NEW: &str = "\
+\t\t\tif (cache[pos]) {
+\t\t\t\t// Typball patch: incremental layout. A long line that grew keeps its layout (with room
+\t\t\t\t// for more), so that LayoutLine can use the positions of the text that did not change.
+\t\t\t\tif ((cache[pos]->lineNumber == lineNumber) && (cache[pos]->maxLineLength < maxChars) &&
+\t\t\t\t\t(cache[pos]->validity == LineLayout::ValidLevel::checkTextAndStyle) &&
+\t\t\t\t\t(cache[pos]->numCharsInLine >= 16384)) {
+\t\t\t\t\tGrowKeepingLayout(cache[pos].get(), maxChars + maxChars / 16 + 4096);
+\t\t\t\t}
+\t\t\t\tif ((cache[pos]->lineNumber != lineNumber) ||
+";
+    const STARTS_OLD: &str = "\t\tconst int newMaxLines = line + 20;\n";
+    const STARTS_NEW: &str = "\
+\t\t// Typball patch: incremental layout. Was line + 20: a line with tens of thousands of wrapped
+\t\t// rows copied the array again every 20 rows.
+\t\tconst int newMaxLines = line + 20 + line / 2;
+";
+    patch_scintilla_file(
+        wxwidgets_dir,
+        "PositionCache.cxx",
+        MARK,
+        "typing into a very long line stays slow",
+        &[
+            (RETRIEVE_BEFORE, &format!("{GROW}{RETRIEVE_BEFORE}")),
+            (RETRIEVE_OLD, RETRIEVE_NEW),
+            (STARTS_OLD, STARTS_NEW),
+        ],
+    );
+}
+
+// Typball patch: the blinking caret made Scintilla paint every row of the line the caret is in
+// (`InvalidateCaret` asks for the document line to be drawn again). With word wrap on and a
+// paragraph that fills the window - or a file that is one line - that is the whole window, twice
+// a second, for as long as the editor has the focus. The caret is in one row: draw that row and
+// its neighbours.
+fn patch_scintilla_caret_rows(wxwidgets_dir: &std::path::Path) {
+    const MARK: &str = "Typball patch: caret rows";
+    const OLD: &str = "\
+\t\tfor (size_t r=0; r<sel.Count(); r++) {
+\t\t\tInvalidateRange(sel.Range(r).caret.Position(), sel.Range(r).caret.Position() + 1);
+\t\t}
+";
+    const NEW: &str = "\
+\t\tfor (size_t r=0; r<sel.Count(); r++) {
+\t\t\t// Typball patch: caret rows. Of a wrapped line, only the rows around the caret (the row
+\t\t\t// above and the row below too: at a wrap point the caret may be drawn on either side).
+\t\t\tconst Sci::Position posCaret = sel.Range(r).caret.Position();
+\t\t\tif (Wrapping() && (posCaret >= 0) && (posCaret <= pdoc->Length())) {
+\t\t\t\tconst int overlap = view.LinesOverlap() ? vs.lineOverlap : 0;
+\t\t\t\tPRectangle rc = RectangleFromRange(Range(posCaret, posCaret + 1), overlap);
+\t\t\t\tconst Point pt = LocationFromPosition(sel.Range(r).caret);
+\t\t\t\trc.top = std::max(rc.top, static_cast<XYPOSITION>(pt.y - vs.lineHeight - overlap));
+\t\t\t\trc.bottom = std::min(rc.bottom, static_cast<XYPOSITION>(pt.y + 2 * vs.lineHeight + overlap));
+\t\t\t\tRedrawRect(rc);
+\t\t\t\tcontinue;
+\t\t\t}
+\t\t\tInvalidateRange(sel.Range(r).caret.Position(), sel.Range(r).caret.Position() + 1);
+\t\t}
+";
+    patch_scintilla_file(
+        wxwidgets_dir,
+        "Editor.cxx",
+        MARK,
+        "the blinking caret keeps repainting the whole wrapped line",
+        &[(OLD, NEW)],
+    );
 }

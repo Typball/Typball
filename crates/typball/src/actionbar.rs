@@ -321,7 +321,7 @@ fn selected_lines(stc: &StyledTextCtrl) -> (i32, i32) {
 
 /// 行頭のマーカーを 1 つ増やす (`#` / `=`)。6 個を超えたら外す
 fn heading(stc: &StyledTextCtrl, marker: char) {
-    let text = stc.get_text();
+    let text = scintilla::text(stc);
     let (first, last) = selected_lines(stc);
     let caret = stc.get_current_pos();
     let mut delta_at_caret = 0;
@@ -356,7 +356,7 @@ fn heading(stc: &StyledTextCtrl, marker: char) {
 
 /// 行頭の `prefix` を付け外しする (選択行のどれかに無ければ全部に付け、全部にあれば外す)
 fn toggle_prefix(stc: &StyledTextCtrl, prefix: &str) {
-    let text = stc.get_text();
+    let text = scintilla::text(stc);
     let (first, last) = selected_lines(stc);
     let caret = stc.get_current_pos();
     let line_text = |line: i32| -> &str {
