@@ -226,8 +226,11 @@ struct Target {
     hwnd: Hwnd,
     /// もともと登録されていたドロップ先 (無ければ null)。参照を 1 つ持つ
     inner: *mut c_void,
-    /// シェルの IDropTargetHelper (作れなければ null)
-    helper: *mut c_void,
+    /// シェルの IDropTargetHelper (ドラッグ中の絵を描く)。最初にファイルのドラッグが入ってきたときに作る
+    /// (作るとシェルの DLL が読み込まれ、起動時に作ると 50 ms 近くかかる)。作れなければ null のまま
+    helper: Cell<*mut c_void>,
+    /// `helper` を作ろうとしたか (失敗しても何度も試さない)
+    helper_tried: Cell<bool>,
     mode: Cell<Mode>,
     /// ファイルのドラッグ中に持っておくデータオブジェクト (離れたときに説明文を戻す)
     data: Cell<*mut c_void>,
@@ -254,8 +257,9 @@ impl Drop for Target {
             if !self.inner.is_null() {
                 com_release(self.inner);
             }
-            if !self.helper.is_null() {
-                com_release(self.helper);
+            let helper = self.helper.get();
+            if !helper.is_null() {
+                com_release(helper);
             }
         }
     }
@@ -281,8 +285,23 @@ impl Target {
         vtbl::<IDropTargetVtbl>(self.inner)
     }
 
-    unsafe fn helper_vtbl(&self) -> Option<&IDropTargetHelperVtbl> {
-        (!self.helper.is_null()).then(|| vtbl::<IDropTargetHelperVtbl>(self.helper))
+    /// シェルの IDropTargetHelper と、その関数表 (無ければ None)。`create` なら、まだ無いときに作る
+    unsafe fn helper(&self, create: bool) -> Option<(*mut c_void, &IDropTargetHelperVtbl)> {
+        if create && !self.helper_tried.replace(true) {
+            let mut helper: *mut c_void = ptr::null_mut();
+            if CoCreateInstance(
+                &CLSID_DRAGDROPHELPER,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IDROPTARGETHELPER,
+                &mut helper,
+            ) == S_OK
+            {
+                self.helper.set(helper);
+            }
+        }
+        let helper = self.helper.get();
+        (!helper.is_null()).then(|| (helper, vtbl::<IDropTargetHelperVtbl>(helper)))
     }
 }
 
@@ -352,8 +371,8 @@ unsafe extern "system" fn drag_enter(
         t.remember_data(data);
         set_description(data, DROPIMAGE_COPY, &tr("dnd.open"));
         *effect = file_effect(*effect);
-        if let Some(h) = t.helper_vtbl() {
-            (h.drag_enter)(t.helper, t.hwnd, data, &pt, *effect);
+        if let Some((helper, h)) = t.helper(true) {
+            (h.drag_enter)(helper, t.hwnd, data, &pt, *effect);
         }
         return S_OK;
     }
@@ -379,8 +398,8 @@ unsafe extern "system" fn drag_over(
     match t.mode.get() {
         Mode::Files => {
             *effect = file_effect(*effect);
-            if let Some(h) = t.helper_vtbl() {
-                (h.drag_over)(t.helper, &pt, *effect);
+            if let Some((helper, h)) = t.helper(false) {
+                (h.drag_over)(helper, &pt, *effect);
             }
             S_OK
         }
@@ -402,8 +421,8 @@ unsafe extern "system" fn drag_leave(this: *mut c_void) -> Hresult {
             if !data.is_null() {
                 set_description(data, DROPIMAGE_INVALID, "");
             }
-            if let Some(h) = t.helper_vtbl() {
-                (h.drag_leave)(t.helper);
+            if let Some((helper, h)) = t.helper(false) {
+                (h.drag_leave)(helper);
             }
             t.forget_data();
             S_OK
@@ -441,8 +460,8 @@ unsafe extern "system" fn on_drop(
             } else {
                 DROPEFFECT_NONE
             };
-            if let Some(h) = t.helper_vtbl() {
-                (h.drop)(t.helper, data, &pt, *effect);
+            if let Some((helper, h)) = t.helper(false) {
+                (h.drop)(helper, data, &pt, *effect);
             }
             t.forget_data();
             S_OK
@@ -587,23 +606,13 @@ pub fn install<W: WxWidget>(window: &W, on_files: Rc<dyn Fn(Vec<String>) -> bool
             com_add_ref(inner);
             RevokeDragDrop(hwnd);
         }
-        let mut helper: *mut c_void = ptr::null_mut();
-        if CoCreateInstance(
-            &CLSID_DRAGDROPHELPER,
-            ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IDROPTARGETHELPER,
-            &mut helper,
-        ) != S_OK
-        {
-            helper = ptr::null_mut();
-        }
         let target = Box::into_raw(Box::new(Target {
             vtbl: &VTBL,
             refs: Cell::new(1),
             hwnd,
             inner,
-            helper,
+            helper: Cell::new(ptr::null_mut()),
+            helper_tried: Cell::new(false),
             mode: Cell::new(Mode::Idle),
             data: Cell::new(ptr::null_mut()),
             on_files,

@@ -78,8 +78,11 @@ pub fn open_one(path: &Path) -> Option<Rc<Viewer>> {
     match Document::open(path, &settings::get()) {
         Ok((doc, text)) => Some(Viewer::new(doc, text)),
         Err(e) => {
+            // エラーの親にするだけの見えないフレーム。出し終えたら必ず壊す: 残すと、ほかのウィンドウを
+            // 全部閉じても wx が「まだウィンドウがある」と見て、プロセスが終わらない
+            let parent = Frame::builder().build();
             crate::dialogs::error(
-                &Frame::builder().build(),
+                &parent,
                 &tr_args(
                     "dialog.open_error",
                     &[
@@ -88,6 +91,7 @@ pub fn open_one(path: &Path) -> Option<Rc<Viewer>> {
                     ],
                 ),
             );
+            parent.destroy();
             None
         }
     }
@@ -95,6 +99,8 @@ pub fn open_one(path: &Path) -> Option<Rc<Viewer>> {
 
 impl Viewer {
     fn new(doc: Document, text: String) -> Rc<Viewer> {
+        // テキストの表示は同梱フォントを名前で使う (Windows は別スレッドの登録が終わるのをここで待つ)
+        crate::fonts::ensure_registered();
         let settings = settings::get();
         let frame = Frame::builder().with_title(&window_title(&doc)).build();
         // メインウィンドウと同じ大きさ (DIP) で、画面の中央に出す
@@ -341,7 +347,11 @@ impl Viewer {
                 win.borrow().frame.raise();
             }
             None => {
-                window::create(std::slice::from_ref(&path), None);
+                // 開けず、設定でエディタのウィンドウも閉じたとき: このウィンドウまで閉じると何も残らず
+                // 終了してしまうので、プレビューは開いたままにする
+                if window::create_with_files(std::slice::from_ref(&path)).is_none() {
+                    return;
+                }
             }
         }
         self.frame.close(true);

@@ -28,6 +28,7 @@
 //! - `update.rs`          GitHub Releases での更新の確認・取得・検証・自分自身の入れ替え
 //! - `update_dialog.rs`   更新のダイアログと進捗表示 (ヘルプ → 更新を確認、起動時の自動確認)
 //! - `instance.rs`        シングルインスタンス (2 つ目の起動は先行プロセスにファイルを渡して終わる)
+//! - `startlog.rs`        起動の内訳の記録 (調査用。環境変数 `TYPBALL_START_LOG`)
 //! - `fonts.rs`           同梱フォント (Noto Sans JP・UDEV Gothic) を OS にプロセス専用で登録する
 //! - `session.rs`         セッション (ウィンドウごとのタブの状態) の記録。設定フォルダの Session/ に起動ごとに 1 ファイル
 //! - `session_dialog.rs`  セッションの一覧 (過去のセッションを見て、選んだウィンドウを開き直す)
@@ -79,6 +80,7 @@ mod settings_dialog;
 mod shortcode;
 mod site;
 mod sitepages;
+mod startlog;
 mod tab;
 mod tabbar;
 mod tabs;
@@ -161,6 +163,9 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    startlog::mark("main");
+    // 同梱フォントの OS への登録 (Windows で約 40 ms) を、他の準備と並行して進める
+    fonts::start_registering();
     let args = parse_args();
     // アンインストーラーから: 設定 → 関連付け でこの Typball に登録した関連付けを解除して終わる
     // (ウィンドウは出さない。先に動いている Typball にも渡さない)
@@ -177,6 +182,7 @@ fn main() {
         update::finish_update(pid);
     }
     let (loaded, load_error) = Settings::load();
+    startlog::mark("settings loaded");
 
     // シングルインスタンス: 先に動いている Typball があればファイルを渡して、このプロセスは終わる
     // (GUI を作る前に済ませるので、ダブルクリックしたファイルはすぐ既存のウィンドウに出る)
@@ -210,7 +216,9 @@ fn main() {
         window::rerender_typst();
         viewer::rerender_typst();
     });
+    startlog::mark("before wx");
     let _ = wxdragon::main(move |app| {
+        startlog::mark("wx initialized");
         // macOS: Finder でファイルを開く (関連付けのダブルクリック、Dock へのドロップ) と、引数ではなく
         // Apple イベントで届く。起動のきっかけになったファイルも、ウィンドウを作った後にここへ届く。
         // 他の OS では何も起きない (wxDragon が macOS だけ実装している)
@@ -223,8 +231,10 @@ fn main() {
             wxdragon::wake_up_idle();
         });
         // 同梱フォント (エディタの UDEV Gothic・プレビューの Noto Sans JP) を wx の部品から名前で使えるよう
-        // このプロセスに登録する。GTK は wx の初期化後でないと登録できないのでここで、ウィンドウを作る前に
-        fonts::register_embedded();
+        // このプロセスに登録する。GTK は wx の初期化後でないと登録できないのでここで、ウィンドウを作る前に。
+        // Windows は main の最初に別スレッドで始めてあり、エディタなどを作る直前に待つ (fonts::ensure_registered)
+        #[cfg(not(windows))]
+        fonts::ensure_registered();
         i18n::set_language(&loaded.general.language);
         settings::set(loaded.clone());
         // ライト / ダーク。最初のウィンドウを作る前に決めておく (後からでも切り替えられるが、
@@ -239,6 +249,7 @@ fn main() {
         // OS のシャットダウン) なら、そのときのウィンドウとタブを開き直し、保存されていなかった文書を戻す
         // (設定によっては、中断されていなくても前回のセッションを開き直す)
         session::start(&session::now());
+        startlog::mark("ready for windows");
         let restored = window::restore_at_startup(&loaded, !args.files.is_empty());
         let win = match restored {
             // 開き直したウィンドウがある: 起動時に渡されたファイルはそこへ足す
@@ -250,6 +261,7 @@ fn main() {
             }
             None => open_at_startup(args.mode, args.files, &loaded),
         };
+        startlog::mark("windows created");
         // 古いセッションを片付ける (別スレッド)
         session::prune(usize::try_from(loaded.session.keep).unwrap_or(usize::MAX));
         if let (Some(win), Some(e)) = (&win, load_error) {
@@ -291,7 +303,10 @@ fn split_by_mode(
     })
 }
 
-/// 起動時にファイルを開く。エディタのウィンドウを作ったらそれを返す (プレビューウィンドウだけなら None)
+/// 起動時にファイルを開く。エディタのウィンドウを作ったらそれを返す (プレビューウィンドウだけなら None)。
+///
+/// 渡されたファイルが 1 つも開けなかったときは、最後のタブを閉じたときの設定 (`[general] last_tab`) に従う:
+/// 空のタブのエディタで起動するか、何も開かずに終了する (None。ウィンドウが 1 つも残らないので wx が終わる)
 fn open_at_startup(
     mode: Option<OpenMode>,
     files: Vec<PathBuf>,
@@ -299,15 +314,15 @@ fn open_at_startup(
 ) -> Option<WindowRef> {
     let (view, edit) = split_by_mode(mode, files, settings);
     if edit.is_empty() && !view.is_empty() {
-        // プレビューだけ: 1 つでも開けたらエディタは出さない。1 つも開けなければ空のエディタで起動する
+        // プレビューだけ: 1 つでも開けたらエディタは出さない
         if viewer::open(&view) > 0 {
             return None;
         }
-        return Some(window::create(&[], None));
+        return window::create_after_failure();
     }
     viewer::open(&view);
     // ファイルが無ければ既定の形式の新規タブ (形式ごとの雛形) を 1 つ開く
-    Some(window::create(&edit, None))
+    window::create_with_files(&edit)
 }
 
 /// 後から起動した Typball から渡された要求を開く (GUI スレッド)。エディタで開くファイルは最後に
@@ -329,7 +344,11 @@ fn open_request(request: Request) {
             window::open_files(&win, &edit);
             win
         }
-        None => window::create(&edit, None),
+        // 1 つも開けず、設定でウィンドウを閉じたときは何も残らない (プレビューウィンドウだけが続く)
+        None => match window::create_with_files(&edit) {
+            Some(win) => win,
+            None => return,
+        },
     };
     let frame = win.borrow().frame;
     window::bring_to_front(&frame);

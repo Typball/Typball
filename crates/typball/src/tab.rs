@@ -601,6 +601,8 @@ impl Tab {
         modified: bool,
         index: Option<usize>,
     ) -> Tab {
+        // エディタは同梱フォントを名前で使う (Windows は別スレッドの登録が終わるのをここで待つ)
+        crate::fonts::ensure_registered();
         let settings = settings::get();
         let filetype = doc.filetype;
         let panes = filetype.panes(&settings);
@@ -629,11 +631,14 @@ impl Tab {
 
         // --- エディタ ---
         let actionbar = ActionBar::new(&editor_box, filetype);
+        crate::startlog::mark("tab: frames");
         let stc = StyledTextCtrl::builder(&editor_box).build();
+        crate::startlog::mark("tab: editor created");
         // 種別ごとのエディタ設定 ([filetypes.*.editor]) を当てるために、先に種別を覚えさせる
         editor::set_filetype(&stc, filetype);
         let settings = settings.for_filetype(filetype);
         editor::setup_editor(&stc, &settings);
+        crate::startlog::mark("tab: editor set up");
         // 右クリックは Scintilla の英語のメニューではなく自前のメニュー (bind_events) を出す
         scintilla::disable_popup(&stc);
         let findbar = FindBar::new(&editor_box, stc);
@@ -760,7 +765,9 @@ impl Tab {
         if panes.show_console && filetype.has_console() {
             tab.place(Pane::Console);
         }
+        crate::startlog::mark("tab: panes placed");
         tab.load_text(text, modified);
+        crate::startlog::mark("tab: text loaded");
 
         let item = TabItem {
             key: tab.key(),
@@ -824,6 +831,7 @@ impl Tab {
         });
         // エディタが自分を描いた直後に、同じ描画の中で不可視文字の記号を描き足す (marks.rs)
         crate::marks::on_painted(&stc, move |dc, update, composing| {
+            crate::startlog::mark_once(&crate::startlog::FIRST_PAINT, "first editor paint");
             crate::marks::paint(&stc, &editor::settings_for(&stc), dc, update, composing);
             // 通知の出ない変化 (折り返しのやり直しなど) で見える行が増えていたら、行番号を付ける
             editor::ensure_line_numbers(&stc);

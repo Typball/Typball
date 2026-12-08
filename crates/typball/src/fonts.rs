@@ -8,7 +8,11 @@
 //!   サブセット化などで中身を変えるなら別の名前にしなければならない)。斜体は OS の合成に任せる
 //!
 //! インストールされていない機械でも使えるように登録し、プロセスが終われば消え、他のアプリには見えない。
-//! wx の初期化後 (GTK はフォントの設定を Pango に渡すので初期化前だと失敗する)、ウィンドウを作る前に 1 回呼ぶ。
+//!
+//! 登録には時間がかかる (Windows で 4 ファイル・約 40 ms) ので、Windows では起動してすぐ別スレッドで始め
+//! ([`start_registering`])、フォントを名前で使う部品を作る直前に終わるのを待つ ([`ensure_registered`])。
+//! その間に GUI スレッドは wx の初期化とウィンドウの枠作りを進める。他の OS は wx の初期化後
+//! (GTK はフォントの設定を Pango に渡すので初期化前だと失敗する)、ウィンドウを作る前に GUI スレッドで登録する。
 
 /// エディタの既定フォントのファミリー名 (同梱の UDEV Gothic)
 pub const EDITOR_FONT_FAMILY: &str = "UDEV Gothic";
@@ -67,10 +71,50 @@ fn all_fonts() -> impl Iterator<Item = (&'static str, &'static [u8])> {
 }
 
 /// 同梱フォントを登録し、登録できたファイルの数を返す
-pub fn register_embedded() -> usize {
+fn register_embedded() -> usize {
     all_fonts()
         .filter(|(name, data)| imp::register(name, data))
         .count()
+}
+
+/// 別スレッドで進めている登録 (Windows)。待ち終えたら None
+#[cfg(windows)]
+static REGISTERING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// 同梱フォントの登録を別スレッドで始める (Windows だけ。GDI への登録はプロセス全体に効き、どのスレッドから
+/// でも行える)。`main` の最初に 1 回呼ぶ。他の OS では何もしない ([`ensure_registered`] が登録する)
+pub fn start_registering() {
+    #[cfg(windows)]
+    if let Ok(mut slot) = REGISTERING.lock() {
+        if slot.is_none() {
+            *slot = Some(std::thread::spawn(|| {
+                register_embedded();
+                crate::startlog::mark("[fonts registered]");
+            }));
+        }
+    }
+}
+
+/// 同梱フォントが登録済みであるようにする。フォントを名前で使う部品 (エディタ・プレビューウィンドウ・
+/// 設定のフォント一覧) を作る前に呼ぶ。何度呼んでもよい (2 回目からは何もしない)。
+/// Windows では [`start_registering`] で始めた登録が終わるのを待つ (ふつうはもう終わっている)。
+/// 他の OS ではここで登録するので、wx の初期化後に GUI スレッドから呼ぶ
+pub fn ensure_registered() {
+    #[cfg(windows)]
+    {
+        let handle = REGISTERING.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            register_embedded();
+        });
+    }
 }
 
 #[cfg(windows)]

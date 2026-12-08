@@ -9,6 +9,8 @@ use wxdragon::prelude::*;
 const TITLE: &str = "Typball";
 
 fn show(parent: &dyn WxWidget, message: &str, title: &str, style: MessageDialogStyle) -> i32 {
+    // 作っている途中でまだ表示していないウィンドウ (起動時にファイルを開いている最中など) を先に出す
+    crate::window::reveal_all();
     MessageDialog::builder(parent, message, title)
         .with_style(style)
         .build()

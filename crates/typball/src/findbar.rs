@@ -13,7 +13,7 @@
 //!   置換側は `\1`)
 //! - メニューの「検索」(`window.rs`) はタブのバーを呼ぶだけで、状態はこのバーが持つ
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wxdragon::prelude::*;
@@ -33,10 +33,9 @@ struct State {
     on_layout: Option<Rc<dyn Fn()>>,
 }
 
-#[derive(Clone)]
-pub struct FindBar {
-    panel: Panel,
-    stc: StyledTextCtrl,
+/// バーの中の部品。最初にバーを使うときに作る ([`FindBar::parts`])
+#[derive(Clone, Copy)]
+struct Parts {
     find: TextCtrl,
     replace: TextCtrl,
     replace_row: Panel,
@@ -44,14 +43,46 @@ pub struct FindBar {
     whole_word: CheckBox,
     regex: CheckBox,
     status: StaticText,
+}
+
+#[derive(Clone)]
+pub struct FindBar {
+    panel: Panel,
+    stc: StyledTextCtrl,
+    /// 中の部品 (まだ作っていなければ None)
+    parts: Rc<Cell<Option<Parts>>>,
     state: Rc<RefCell<State>>,
 }
 
 impl FindBar {
+    /// 空のバー (隠れたパネル) だけを作る。中の入力欄やボタンは、バーを最初に出すときに作る:
+    /// タブごとに 10 個あまりの部品を作ると 30 ms 前後かかり、検索しないタブではそれが無駄になる
     pub fn new(parent: &Panel, stc: StyledTextCtrl) -> FindBar {
         let panel = Panel::builder(parent).build();
+        panel.show(false);
+        FindBar {
+            panel,
+            stc,
+            parts: Rc::new(Cell::new(None)),
+            state: Rc::new(RefCell::new(State {
+                replace_mode: false,
+                on_layout: None,
+            })),
+        }
+    }
+
+    /// 中の部品。無ければここで作る
+    fn parts(&self) -> Parts {
+        match self.parts.get() {
+            Some(parts) => parts,
+            None => self.build(),
+        }
+    }
+
+    fn build(&self) -> Parts {
+        let panel = self.panel;
         // 寸法は DIP で書き、置き先の画面の拡大率で実ピクセルにする (以後の拡大率の変化は wx が直す)
-        let px = |v: i32| parent.from_dip_int(v);
+        let px = |v: i32| panel.from_dip_int(v);
         let find = TextCtrl::builder(&panel)
             .with_style(TextCtrlStyle::ProcessEnter)
             .with_size(Size::new(px(FIELD_WIDTH), -1))
@@ -131,11 +162,8 @@ impl FindBar {
             px(GAP / 2),
         );
         panel.set_sizer(col, true);
-        panel.show(false);
 
-        let bar = FindBar {
-            panel,
-            stc,
+        let parts = Parts {
             find,
             replace,
             replace_row,
@@ -143,11 +171,10 @@ impl FindBar {
             whole_word,
             regex,
             status,
-            state: Rc::new(RefCell::new(State {
-                replace_mode: false,
-                on_layout: None,
-            })),
         };
+        // イベントをつなぐ前に覚えておく (ハンドラは `parts()` で部品を引く)
+        self.parts.set(Some(parts));
+        let bar = self.clone();
 
         // --- イベント ---
         find.on_text_updated({
@@ -207,7 +234,7 @@ impl FindBar {
             let bar = bar.clone();
             move |_| bar.hide()
         });
-        bar
+        parts
     }
 
     pub fn window(&self) -> &Panel {
@@ -225,10 +252,12 @@ impl FindBar {
 
     /// 入力欄のどちらかにフォーカスがあればそれを返す (編集メニューの振り分け用)
     pub fn focused_text(&self) -> Option<TextCtrl> {
-        if self.find.has_focus() {
-            Some(self.find)
-        } else if self.replace.has_focus() {
-            Some(self.replace)
+        // まだ部品を作っていなければ、フォーカスがあるはずもない (ここでは作らない)
+        let parts = self.parts.get()?;
+        if parts.find.has_focus() {
+            Some(parts.find)
+        } else if parts.replace.has_focus() {
+            Some(parts.replace)
         } else {
             None
         }
@@ -238,15 +267,15 @@ impl FindBar {
     pub fn show(&self, replace: bool) {
         let selected = self.stc.get_selected_text();
         if !selected.is_empty() && !selected.contains(['\n', '\r']) {
-            self.find.set_value(&selected);
+            self.parts().find.set_value(&selected);
         }
         self.state.borrow_mut().replace_mode = replace;
-        self.replace_row.show(replace);
+        self.parts().replace_row.show(replace);
         self.panel.show(true);
         self.set_status("");
         self.relayout();
-        self.find.set_focus();
-        self.find.select_all();
+        self.parts().find.set_focus();
+        self.parts().find.select_all();
     }
 
     /// バーを隠してエディタにフォーカスを戻す
@@ -268,19 +297,19 @@ impl FindBar {
     }
 
     fn set_status(&self, text: &str) {
-        self.status.set_label(text);
+        self.parts().status.set_label(text);
         self.panel.layout();
     }
 
     fn flags(&self) -> i32 {
         let mut flags = 0;
-        if self.match_case.is_checked() {
+        if self.parts().match_case.is_checked() {
             flags |= scintilla::SCFIND_MATCHCASE;
         }
-        if self.whole_word.is_checked() {
+        if self.parts().whole_word.is_checked() {
             flags |= scintilla::SCFIND_WHOLEWORD;
         }
-        if self.regex.is_checked() {
+        if self.parts().regex.is_checked() {
             flags |= scintilla::SCFIND_REGEXP | scintilla::SCFIND_POSIX;
         }
         flags
@@ -293,7 +322,7 @@ impl FindBar {
     }
 
     fn search(&self, start: i32, end: i32) -> Option<(i32, i32)> {
-        let text = self.find.get_value();
+        let text = self.parts().find.get_value();
         scintilla::search(&self.stc, start, end, &text, self.flags())
     }
 
@@ -316,7 +345,7 @@ impl FindBar {
                 true
             }
             None => {
-                if !self.find.get_value().is_empty() {
+                if !self.parts().find.get_value().is_empty() {
                     self.set_status(&tr("find.not_found"));
                 }
                 false
@@ -326,7 +355,7 @@ impl FindBar {
 
     /// 入力中: 選択範囲の先頭から探し直す (いま選んでいる一致がまだ一致するならそこに留まる)
     fn search_incremental(&self) {
-        if self.find.get_value().is_empty() {
+        if self.parts().find.get_value().is_empty() {
             self.set_status("");
             return;
         }
@@ -337,7 +366,7 @@ impl FindBar {
 
     /// 次 (前) の一致へ。検索語が空ならバーを出すだけ。見つかれば true
     pub fn find_next(&self, forward: bool) -> bool {
-        if self.find.get_value().is_empty() {
+        if self.parts().find.get_value().is_empty() {
             self.show(self.state.borrow().replace_mode);
             return false;
         }
@@ -353,9 +382,12 @@ impl FindBar {
         if lo != hi {
             if let Some((s, e)) = self.search(lo, hi) {
                 if s == lo && e == hi {
-                    let replacement = self.replace.get_value();
-                    let n =
-                        scintilla::replace_target(&self.stc, &replacement, self.regex.is_checked());
+                    let replacement = self.parts().replace.get_value();
+                    let n = scintilla::replace_target(
+                        &self.stc,
+                        &replacement,
+                        self.parts().regex.is_checked(),
+                    );
                     self.stc.set_selection(s, s + n.max(0));
                 }
             }
@@ -365,11 +397,11 @@ impl FindBar {
 
     /// 文書全体で置き換える (1 回の「元に戻す」で戻せる)
     pub fn replace_all(&self) {
-        if self.find.get_value().is_empty() {
+        if self.parts().find.get_value().is_empty() {
             return;
         }
-        let replacement = self.replace.get_value();
-        let regex = self.regex.is_checked();
+        let replacement = self.parts().replace.get_value();
+        let regex = self.parts().regex.is_checked();
         let mut count = 0;
         let mut pos = 0;
         scintilla::begin_undo_action(&self.stc);

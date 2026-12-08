@@ -66,6 +66,8 @@ where
         Err(RecvTimeoutError::Timeout) => {}
     }
     WAITING.with(|w| w.set(true));
+    // 作っている途中でまだ表示していないウィンドウ (起動時に大きなファイルを開いている最中など) を先に出す
+    crate::window::reveal_all();
     let result = wait_with_dialog(parent, message, note, rx);
     WAITING.with(|w| w.set(false));
     result

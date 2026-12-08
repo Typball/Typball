@@ -257,26 +257,103 @@ impl MainWindow {
 // 生成
 // ---------------------------------------------------------------------------
 
-/// ウィンドウを作って表示する。`files` が空なら既定の形式の新規タブを 1 つ開く
-/// (`initial_text` があればその内容で)。
-pub fn create(files: &[PathBuf], initial_text: Option<&str>) -> WindowRef {
+/// 既定の形式の新規タブ (形式ごとの雛形) を 1 つ開いたウィンドウを作って表示する
+pub fn create() -> WindowRef {
     let win = build_window(None, None);
-    if files.is_empty() {
-        new_tab(&win, default_filetype(&settings::get()), initial_text);
-    } else {
-        for path in files {
-            open_file(&win, path);
-        }
-    }
+    new_tab(&win, default_filetype(&settings::get()), None);
+    reveal(&win);
     win
 }
 
-/// タブ無しのウィンドウ (タブの移動用)。`position` を指定しなければ設定の位置
+/// ウィンドウを作って `files` を開く (空なら [`create`] と同じ)。
+///
+/// 1 つも開けなかった (存在しない、読めない、確認で取りやめた) ときは、最後のタブを閉じたときと同じに
+/// 設定 `[general] last_tab` に従う: 空のタブを 1 つ開くか、ウィンドウを閉じて None を返す
+/// (ほかにウィンドウが無ければ、そのまま終了になる)
+pub fn create_with_files(files: &[PathBuf]) -> Option<WindowRef> {
+    if files.is_empty() {
+        return Some(create());
+    }
+    let win = build_window(None, None);
+    for path in files {
+        open_file(&win, path);
+    }
+    show_or_settle(win)
+}
+
+/// 開くはずだったファイルが 1 つも開けなかったときのウィンドウ ([`create_with_files`] で全部が
+/// 開けなかったときと同じ。プレビューウィンドウで開くはずのファイルが開けなかったときに使う)
+pub fn create_after_failure() -> Option<WindowRef> {
+    show_or_settle(build_window(None, None))
+}
+
+/// 作ったウィンドウを表示する。タブが 1 つも入っていなければ [`settle_without_tabs`] に任せ、
+/// ウィンドウを閉じたら None
+fn show_or_settle(win: WindowRef) -> Option<WindowRef> {
+    if win.borrow().tabs.is_empty() && !settle_without_tabs(&win) {
+        return None;
+    }
+    reveal(&win);
+    Some(win)
+}
+
+/// タブが 1 つも無いウィンドウを、設定 `[general] last_tab` に従って始末する: 空のタブを 1 つ開くか、
+/// ウィンドウを閉じる (最後のウィンドウなら終了になる)。ウィンドウが残るなら true
+fn settle_without_tabs(win: &WindowRef) -> bool {
+    let settings = settings::get();
+    match settings.general.last_tab {
+        LastTab::KeepEmpty => {
+            new_tab(win, default_filetype(&settings), None);
+            true
+        }
+        LastTab::CloseWindow => {
+            // on_close はタブが無いので確認無しで通る。破棄は wx がアイドル時に行う
+            let frame = win.borrow().frame;
+            frame.close(false);
+            false
+        }
+    }
+}
+
+/// タブ無しのウィンドウ (タブの移動用)。`position` を指定しなければ設定の位置。
+/// タブを入れた側が [`reveal`] で表示する
 fn create_empty(position: Option<Point>) -> WindowRef {
     build_window(position, None)
 }
 
-/// フレーム・メニュー・タブバー・ステータスバーを作って表示する (タブは入れない)。
+/// 作ったウィンドウを表示する (もう出ていれば何もしない)。
+///
+/// Windows では [`build_window`] はウィンドウを表示しない。先に表示すると、枠と空の中身がすぐ画面に出て、
+/// タブ (エディタやペイン) ができるまでの間 (0.1 秒あまり) 空のウィンドウが見える。子ウィンドウを見えている
+/// ウィンドウの中に作るのも、隠れているうちに作るより遅い。タブを入れ終えてから表示すれば、中身ごと一度に出る。
+/// ウィンドウを作った側は、タブを入れた後に必ずこれを呼ぶ (ほかの OS では `build_window` がもう表示している)
+fn reveal(win: &WindowRef) {
+    let frame = win.borrow().frame;
+    if frame.is_shown() {
+        return;
+    }
+    crate::startlog::mark("window: showing");
+    frame.show(true);
+    crate::startlog::mark("window: shown");
+    // 隠れている間に当てたフォーカスは、表示したときに他の部品へ移ることがあるので当て直す
+    let tab = win.borrow().current_tab();
+    if let Some(tab) = tab {
+        tab.focus_editor();
+    }
+}
+
+/// まだ表示していないウィンドウをすべて表示する。ウィンドウを親にしたダイアログを出す前に呼ぶ
+/// (ファイルを開く途中の確認やエラーが、何も無い画面にダイアログだけ出ることのないように)
+pub fn reveal_all() {
+    for win in all_windows() {
+        // タブを入れている最中 (borrow_mut) に呼ばれることはないが、念のため借りられないときは飛ばす
+        if win.try_borrow().is_ok() {
+            reveal(&win);
+        }
+    }
+}
+
+/// フレーム・メニュー・タブバー・ステータスバーを作る (タブは入れない。Windows では表示もしない: [`reveal`])。
 /// `place` はセッションから開き直すウィンドウの位置と大きさ (無ければ設定のもの)
 fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> WindowRef {
     let settings = settings::get();
@@ -299,7 +376,8 @@ fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> Wi
     // セッションから開き直すウィンドウで戻す
     let maximize = saved.maximized && offset == 0 && position.is_none();
 
-    // ウィンドウは位置・サイズ・中身をすべて決めてから表示する (起動時のちらつき防止)。
+    // ウィンドウは位置・サイズ・中身をすべて決めてから表示する (起動時のちらつき防止。Windows ではタブも
+    // 入れてから: reveal)。
     // サイズは作ったあと、置き先のモニターの拡大率で DIP から換算して当てる (winplace::restore)
     let mut builder = Frame::builder().with_title("Typball");
     let saved_position = match (saved.x, saved.y) {
@@ -310,8 +388,10 @@ fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> Wi
     if let Some(p) = position {
         builder = builder.with_position(p);
     }
+    crate::startlog::mark("window: start");
     let frame = builder.build();
     crate::winplace::restore(&frame, &saved, position);
+    crate::startlog::mark("window: frame");
     crate::appicon::apply(&frame);
     let status = frame.create_status_bar(
         STATUS_FIELD_WIDTHS.len() as i32,
@@ -321,6 +401,7 @@ fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> Wi
     );
     status.set_status_widths(&status_widths(&frame));
     let eol = EolField::new(&status);
+    crate::startlog::mark("window: status bar");
     // 拡大率の違うモニターへ移ったら欄の幅を測り直す (wx は欄の幅を拡大率に合わせて直さない。
     // WM_DPICHANGED を処理したあとにウィンドウの大きさを変えるので、サイズイベントで拡大率の変化を見る)
     frame.on_size({
@@ -415,7 +496,9 @@ fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> Wi
             }
         }
     });
+    crate::startlog::mark("window: tool bar and tab bar");
     build_menu_bar(&win);
+    crate::startlog::mark("window: menu bar");
 
     frame.on_menu({
         let weak = weak.clone();
@@ -533,7 +616,17 @@ fn build_window(position: Option<Point>, place: Option<&settings::Window>) -> Wi
     }
     #[cfg(windows)]
     end_session::watch(&frame);
-    frame.show(true);
+    if cfg!(windows) {
+        // 表示する前にタブを入れるので、ここで中身 (ツールバー・タブバー・ページの置き場) を今の大きさに
+        // 並べておく。並べないと置き場の大きさが決まらず、タブのペインの幅を間違った大きさから計算する
+        // ことになる (最大化で出すときは、wx が最大化後の大きさを返すので、その大きさで並ぶ)
+        frame.layout();
+    } else {
+        // macOS と GTK は今までどおり先に表示する (reveal は何もしない)。どちらも表示した瞬間に空の
+        // ウィンドウが見えるわけではなく起動は十分速い。表示前に中身を作る順は Windows でしか確かめていない
+        frame.show(true);
+    }
+    crate::startlog::mark("window: built");
     win
 }
 
@@ -639,6 +732,7 @@ fn bind_toolbar(win: &WindowRef, toolbar: &ToolBar) {
     // (wxToolBar の UpdateUI と同じやり方)。変わったときだけ描き直す
     let frame = win.borrow().frame;
     frame.on_idle(move |_| {
+        crate::startlog::mark_once(&crate::startlog::FIRST_IDLE, "first idle");
         let Some(win) = weak.upgrade() else {
             return;
         };
@@ -1281,7 +1375,7 @@ fn handle_menu(win: &WindowRef, id: i32) {
             }
         }
         ID_NEW_WINDOW => {
-            create(&[], None);
+            create();
         }
         ID_MOVE_TAB => {
             if let Some(tab) = current {
@@ -1716,7 +1810,9 @@ fn add_tab(
     index: Option<usize>,
 ) -> Tab {
     let host = win.borrow().host.clone();
+    crate::startlog::mark("tab: start");
     let tab = Tab::new(&host, doc, text, modified, index);
+    crate::startlog::mark("tab: created");
     {
         let mut w = win.borrow_mut();
         let index = index.unwrap_or(w.tabs.len()).min(w.tabs.len());
@@ -1724,6 +1820,7 @@ fn add_tab(
         w.show_page(index);
     }
     on_tab_changed(win);
+    crate::startlog::mark("tab: selected");
     tab
 }
 
@@ -2368,17 +2465,7 @@ fn close_tab(win: &WindowRef, tab: &Tab) -> bool {
     }
     remove_tab(win, tab);
     if win.borrow().tabs.is_empty() {
-        let settings = settings::get();
-        match settings.general.last_tab {
-            LastTab::KeepEmpty => {
-                new_tab(win, default_filetype(&settings), None);
-            }
-            LastTab::CloseWindow => {
-                // on_close はタブが無いので確認無しで通る。破棄は wx がアイドル時に行う
-                let frame = win.borrow().frame;
-                frame.close(false);
-            }
-        }
+        settle_without_tabs(win);
     }
     true
 }
@@ -2464,6 +2551,8 @@ fn move_tab_to_window(win: &WindowRef, tab: &Tab, target: &WindowRef, index: Opt
     let doc = tab.doc.borrow().clone();
     let modified = tab.is_modified();
     add_tab(target, doc, &text, modified, index);
+    // 切り離したタブの新しいウィンドウは、ここで初めて表示する
+    reveal(target);
     remove_tab(win, tab);
     target.borrow().frame.raise();
     let frame = win.borrow().frame;
@@ -2643,10 +2732,7 @@ fn open_settings(win: &WindowRef) {
 /// 進めるので、無ければ作る
 pub(crate) fn open_settings_from_viewer(frame: &Frame) {
     if edit_settings(frame) {
-        let win = all_windows()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| create(&[], None));
+        let win = all_windows().into_iter().next().unwrap_or_else(create);
         update_dialog::check_now(&win);
     }
 }
@@ -3084,6 +3170,7 @@ fn restore_windows(states: &[WindowState], pid: u32, snapshots: &mut Snapshots) 
         // 選んでいたタブを選び直す (開けなかったら先頭)
         let index = active.and_then(|tab| tab.index()).unwrap_or(0);
         select_tab(&win, index);
+        reveal(&win);
         out.windows.push(win);
     }
     out
@@ -3147,7 +3234,7 @@ pub fn restore_at_startup(settings: &Settings, opening_files: bool) -> Option<Wi
         items.sort_by_key(|item| (item.pid, item.id));
         let target = match restored.windows.first() {
             Some(win) => win.clone(),
-            None => create(&[], None),
+            None => create(),
         };
         for item in items {
             add_recovered_tab(&target, item);

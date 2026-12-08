@@ -95,6 +95,8 @@ fn pending_settings(current: &Settings) -> Settings {
 
 /// ダイアログを開き、OK なら新しい設定を返す (キャンセルなら None)
 pub fn show(parent: &Frame, current: &Settings) -> Option<Outcome> {
+    // フォントの一覧に同梱フォントも出す
+    crate::fonts::ensure_registered();
     let dialog = Dialog::builder(parent, &tr("settings.title"))
         .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
         .build();

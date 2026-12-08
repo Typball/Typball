@@ -114,6 +114,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
     patch_scintilla_long_lines(&wxwidgets_dir);
     patch_scintilla_incremental_layout(&wxwidgets_dir);
     patch_scintilla_caret_rows(&wxwidgets_dir);
+    // Typball patch: do not create the shell's drag image helper for every drop target at startup
+    patch_wx_lazy_drag_helper(&wxwidgets_dir);
     println!("cargo::rerun-if-changed=typball-patches");
 
     // --- 1. Generate FFI Bindings ---
@@ -1617,8 +1619,17 @@ fn patch_scintilla_file(
     left_as: &str,
     edits: &[(&str, &str)],
 ) {
-    let path = wxwidgets_dir.join("src/stc/scintilla/src").join(file);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    patch_wx_file(
+        &wxwidgets_dir.join("src/stc/scintilla/src").join(file),
+        mark,
+        left_as,
+        edits,
+    );
+}
+
+// The same for any source file of the downloaded wxWidgets tree (`path` is the file itself).
+fn patch_wx_file(path: &std::path::Path, mark: &str, left_as: &str, edits: &[(&str, &str)]) {
+    let Ok(text) = std::fs::read_to_string(path) else {
         println!("cargo::warning=Typball patch: cannot read {}", path.display());
         return;
     };
@@ -1637,9 +1648,52 @@ fn patch_scintilla_file(
         patched = patched.replacen(old, new, 1);
     }
     debug_assert!(patched.contains(mark));
-    if let Err(e) = std::fs::write(&path, patched) {
+    if let Err(e) = std::fs::write(path, patched) {
         println!("cargo::warning=Typball patch: cannot write {}: {e}", path.display());
     }
+}
+
+// Typball patch: wxMSW creates the shell's drag image helper (CLSID_DragDropHelper) the moment a
+// drop target is registered with a window. The first one loads WindowsCodecs.dll and friends and
+// takes 30-50 ms, and wxStyledTextCtrl registers a drop target when it is created, so every start
+// of Typball paid for it before the window appeared. The helper only draws the image under the
+// pointer while something is dragged over the window: create it when the first drag comes in.
+fn patch_wx_lazy_drag_helper(wxwidgets_dir: &std::path::Path) {
+    const MARK: &str = "Typball patch: lazy drag image helper";
+    const REGISTER_OLD: &str = "\
+    m_pIDropTarget->SetHwnd((HWND)hwnd);
+
+    MSWInitDragImageSupport();
+";
+    const REGISTER_NEW: &str = "\
+    m_pIDropTarget->SetHwnd((HWND)hwnd);
+
+    // Typball patch: lazy drag image helper. Created in MSWUpdateDragImageOnEnter() instead.
+";
+    const ENTER_OLD: &str = "\
+    // call corresponding event on drop target helper
+    if ( m_dropTargetHelper != nullptr )
+    {
+        POINT pt = {x, y};
+        DWORD dwEffect = ConvertDragResultToEffect(dragResult);
+        m_dropTargetHelper->DragEnter(";
+    const ENTER_NEW: &str = "\
+    // Typball patch: lazy drag image helper. The first drag over this window creates it.
+    if ( m_dropTargetHelper == nullptr )
+        MSWInitDragImageSupport();
+
+    // call corresponding event on drop target helper
+    if ( m_dropTargetHelper != nullptr )
+    {
+        POINT pt = {x, y};
+        DWORD dwEffect = ConvertDragResultToEffect(dragResult);
+        m_dropTargetHelper->DragEnter(";
+    patch_wx_file(
+        &wxwidgets_dir.join("src/msw/ole/droptgt.cpp"),
+        MARK,
+        "every drop target creates the drag image helper at once",
+        &[(REGISTER_OLD, REGISTER_NEW), (ENTER_OLD, ENTER_NEW)],
+    );
 }
 
 // Typball patch: a line of megabytes (a JSON file without line ends, say) made every paint walk the
