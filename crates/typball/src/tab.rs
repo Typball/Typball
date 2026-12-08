@@ -337,8 +337,10 @@ pub enum Pane {
 }
 
 fn new_splitter<W: WxWidget>(parent: &W) -> SplitterWindow {
+    // 枠 (SplitterWindowStyle::Default = wxSP_3DBORDER) は付けない。スプリッターは 4 重に入れ子にしているので、
+    // 枠を描く macOS では 2px × 4 = 8px の太い縁がエディタの周りに出る (Windows のテーマと GTK は枠を描かない)
     let s = SplitterWindow::builder(parent)
-        .with_style(SplitterWindowStyle::LiveUpdate | SplitterWindowStyle::Default)
+        .with_style(SplitterWindowStyle::LiveUpdate)
         .build();
     s.set_minimum_pane_size(parent.from_dip_int(MIN_PANE));
     s
@@ -824,13 +826,18 @@ impl Tab {
     // -----------------------------------------------------------------------
 
     /// 編集メニュー (Ctrl+C など) の相手。フォーカスのあるコントロールで決める:
-    /// 検索バーの入力欄 → エディタ → プレビューの WebView (あれば) → それ以外はエディタ
+    /// 検索バーの入力欄 → コンソール → エディタ → プレビューの WebView (あれば) → それ以外はエディタ
     pub fn edit_target(&self) -> EditTarget {
         if let Some(diagram) = self.diagram() {
             return EditTarget::Diagram(diagram);
         }
         if let Some(text) = self.findbar.focused_text() {
             return EditTarget::Text(text);
+        }
+        // コンソール (読み取り専用の欄)。ここで拾わないと、下の「エディタにフォーカスが無ければ
+        // プレビュー」に落ちて、コンソールで選んだ文字ではなくプレビューの選択がコピーされる
+        if let Some(console) = self.active_console().filter(|t| t.has_focus()) {
+            return EditTarget::Text(console);
         }
         if self.stc.has_focus() {
             return EditTarget::Editor(self.stc);

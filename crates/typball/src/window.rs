@@ -42,7 +42,7 @@ use crate::toolbar::{ToolBar, ToolItem};
 use crate::update_dialog;
 
 /// wxID_PREFERENCES。macOS ではこの ID のメニュー項目がアプリメニューの「設定…」に移される。
-const ID_PREFERENCES: i32 = 5022;
+pub(crate) const ID_PREFERENCES: i32 = 5022;
 const ID_NEW: i32 = ID_HIGHEST + 1;
 /// 形式を選んで新規: ID_NEW_TYPE_BASE + FileType::ALL の添字
 const ID_NEW_TYPE_BASE: i32 = ID_HIGHEST + 2;
@@ -968,13 +968,6 @@ pub fn build_menu_bar(win: &WindowRef) {
         ItemKind::Check,
     );
     let actions = actions_menu(None);
-    let tools = Menu::builder()
-        .append_item(
-            ID_PREFERENCES,
-            &tr("menu.preferences"),
-            &tr("menu.help_text.preferences"),
-        )
-        .build();
     let help = Menu::builder()
         .append_item(
             ID_CHECK_UPDATE,
@@ -984,15 +977,32 @@ pub fn build_menu_bar(win: &WindowRef) {
         .append_separator()
         .append_item(ID_ABOUT, &tr("menu.about"), &tr("menu.help_text.about"))
         .build();
-    let bar = MenuBar::builder()
+    let mut bar = MenuBar::builder()
         .append(file, &tr("menu.file"))
         .append(edit, &tr("menu.edit"))
         .append(search, &tr("menu.search"))
         .append(view, &tr("menu.view"))
-        .append(actions, &tr("menu.actions"))
-        .append(tools, &tr("menu.tools"))
-        .append(help, &tr("menu.help"))
-        .build();
+        .append(actions, &tr("menu.actions"));
+    // 「設定」は macOS ではアプリメニューへ移される (ID_PREFERENCES)。それしか無い「ツール」は空のまま
+    // 残ってしまうので作らず、項目は移される元としてヘルプに置いておく (ヘルプには表示されない)
+    if cfg!(target_os = "macos") {
+        help.append(
+            ID_PREFERENCES,
+            &tr("menu.preferences"),
+            &tr("menu.help_text.preferences"),
+            ItemKind::Normal,
+        );
+    } else {
+        let tools = Menu::builder()
+            .append_item(
+                ID_PREFERENCES,
+                &tr("menu.preferences"),
+                &tr("menu.help_text.preferences"),
+            )
+            .build();
+        bar = bar.append(tools, &tr("menu.tools"));
+    }
+    let bar = bar.append(help, &tr("menu.help")).build();
     frame.set_menu_bar(bar);
     update_dynamic_menus(win);
 }
@@ -1362,6 +1372,8 @@ fn handle_menu(win: &WindowRef, id: i32) {
         ID_PREFERENCES => open_settings(win),
         ID_ABOUT => show_about(&win.borrow().frame),
         ID_CHECK_UPDATE => update_dialog::check_now(win),
+        // macOS の「終了」はアプリの終了: プレビューウィンドウも閉じる
+        ID_EXIT if cfg!(target_os = "macos") => quit_app(),
         ID_EXIT => quit(),
         ID_SESSION_RESTORE => restore_previous_session(win),
         ID_SESSION_LIST => show_sessions(win),
@@ -2619,25 +2631,43 @@ fn error_dialog(frame: &Frame, message: &str) {
 /// 設定ダイアログを開き、OK なら保存して全ウィンドウに反映する
 fn open_settings(win: &WindowRef) {
     let frame = win.borrow().frame;
+    // 設定の「更新を今すぐ確認」(反映した後のチャネルで確認する)
+    if edit_settings(&frame) {
+        update_dialog::check_now(win);
+    }
+}
+
+/// プレビューウィンドウから設定を開く (macOS のアプリメニュー)。更新の確認はエディタのウィンドウで
+/// 進めるので、無ければ作る
+pub(crate) fn open_settings_from_viewer(frame: &Frame) {
+    if edit_settings(frame) {
+        let win = all_windows()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| create(&[], None));
+        update_dialog::check_now(&win);
+    }
+}
+
+/// 設定ダイアログを `frame` の上に出し、変わっていれば保存して全ウィンドウに反映する。
+/// 「更新を今すぐ確認」が押されていたら true
+fn edit_settings(frame: &Frame) -> bool {
     let before = settings::get();
-    let Some(outcome) = settings_dialog::show(&frame, &before) else {
-        return;
+    let Some(outcome) = settings_dialog::show(frame, &before) else {
+        return false;
     };
     let after = outcome.settings;
     if after != before {
         settings::set(after.clone());
         if let Err(e) = after.save() {
             status(
-                &frame,
+                frame,
                 &tr_args("status.settings_save_error", &[("error", &e)]),
             );
         }
         apply_settings(&before, &after);
     }
-    // 設定の「更新を今すぐ確認」(反映した後のチャネルで確認する)
-    if outcome.check_update {
-        update_dialog::check_now(win);
-    }
+    outcome.check_update
 }
 
 /// 設定を 1 か所変えて保存し、全ウィンドウに反映する (表示メニューからの変更用)
@@ -2739,7 +2769,7 @@ fn apply_theme(changed: theme::Changed) {
 }
 
 /// バージョン情報
-fn show_about(frame: &Frame) {
+pub(crate) fn show_about(frame: &Frame) {
     let mut info = AboutDialogInfo::new();
     info.set_name("Typball");
     info.set_version(&crate::update::version_label());
@@ -2836,6 +2866,19 @@ fn quit() {
             session::cancel_quit(&session::now());
             record_session();
             break;
+        }
+    }
+}
+
+/// アプリを終了する (macOS の「Typball を終了」)。エディタのウィンドウを閉じ ([`quit`])、未保存の確認で
+/// 取りやめられなければ、プレビューウィンドウも閉じる
+pub(crate) fn quit_app() {
+    if !all_windows().is_empty() {
+        quit();
+    }
+    if all_windows().is_empty() {
+        for frame in crate::viewer::frames() {
+            frame.close(true);
         }
     }
 }

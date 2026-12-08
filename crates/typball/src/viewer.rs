@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use wxdragon::id::{ID_ABOUT, ID_EXIT, ID_HIGHEST};
 use wxdragon::prelude::*;
 
 use crate::document::Document;
@@ -25,6 +26,10 @@ use crate::preview::TypstView;
 use crate::settings;
 use crate::webpreview::{self, WebPreview};
 use crate::window;
+
+/// メニュー (macOS): エディタで開く / ウィンドウを閉じる
+const ID_MENU_EDIT: i32 = ID_HIGHEST + 1;
+const ID_MENU_CLOSE: i32 = ID_HIGHEST + 2;
 
 /// 外部変更を確認する間隔 (ms)
 const EXTERNAL_CHECK_MS: i32 = 2000;
@@ -116,6 +121,7 @@ impl Viewer {
         crate::window::watch_system_theme(&frame);
         let status = frame.create_status_bar(1, STATUS_BAR_STYLE, -1, "status");
         let _ = status;
+        build_menu_bar(&frame);
 
         // 上のバー: ファイル名と「編集」
         let bar = Panel::builder(&frame).build();
@@ -200,6 +206,25 @@ impl Viewer {
             move |_| {
                 if let Some(v) = weak.upgrade() {
                     v.open_in_editor();
+                }
+            }
+        });
+        // メニュー (macOS だけにある。build_menu_bar)
+        self.frame.on_menu({
+            let weak = weak.clone();
+            move |event| {
+                let Some(v) = weak.upgrade() else {
+                    return;
+                };
+                match event.get_id() {
+                    ID_MENU_EDIT => v.open_in_editor(),
+                    ID_MENU_CLOSE => {
+                        v.frame.close(true);
+                    }
+                    ID_ABOUT => window::show_about(&v.frame),
+                    window::ID_PREFERENCES => window::open_settings_from_viewer(&v.frame),
+                    ID_EXIT => window::quit_app(),
+                    _ => {}
                 }
             }
         });
@@ -342,10 +367,16 @@ pub fn apply_settings(before: &settings::Settings, after: &settings::Settings) {
     let font_changed = before.preview.font_face != after.preview.font_face
         || before.preview.font_size != after.preview.font_size;
     let tab_changed = before.preview.tab_width != after.preview.tab_width;
+    let viewers: Vec<Rc<Viewer>> = VIEWERS.with(|v| v.borrow().clone());
+    // 表示言語が変わった: メニューを作り直す (言語は呼び出し側が先に切り替えている)
+    if before.general.language != after.general.language {
+        for viewer in &viewers {
+            build_menu_bar(&viewer.frame);
+        }
+    }
     if !font_changed && !tab_changed {
         return;
     }
-    let viewers: Vec<Rc<Viewer>> = VIEWERS.with(|v| v.borrow().clone());
     for viewer in viewers {
         match &viewer.content {
             Content::Typst(_) if font_changed => viewer.render(),
@@ -406,6 +437,25 @@ pub fn apply_theme(changed: crate::theme::Changed) {
 }
 
 /// "report.typ (プレビュー) - Typball"。末尾はメインウィンドウと同じ " - Typball"
+/// macOS のメニューバー。macOS のメニューバーはアプリのもので、手前のウィンドウのものが出る。
+/// ウィンドウにメニューバーが無いと、アプリメニューから「終了」(⌘Q) も「設定」も消えてしまう。
+/// ID_ABOUT / ID_PREFERENCES / ID_EXIT の項目は、wx がアプリメニューへ移す (ファイルには出ない)。
+/// ほかの OS ではメニューバーを付けない (ウィンドウの中に場所を取る)
+fn build_menu_bar(frame: &Frame) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let file = Menu::builder()
+        .append_item(ID_MENU_EDIT, &tr("viewer.menu_edit"), "")
+        .append_item(ID_MENU_CLOSE, &tr("viewer.menu_close"), "")
+        .append_item(ID_ABOUT, &tr("menu.about"), "")
+        .append_item(window::ID_PREFERENCES, &tr("menu.preferences"), "")
+        .append_item(ID_EXIT, &tr("menu.exit"), "")
+        .build();
+    let bar = MenuBar::builder().append(file, &tr("menu.file")).build();
+    frame.set_menu_bar(bar);
+}
+
 fn window_title(doc: &Document) -> String {
     format!("{} ({}) - Typball", doc.title(), tr("viewer.title"))
 }

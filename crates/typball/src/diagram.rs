@@ -37,7 +37,8 @@ const CSS: &str = include_str!("../assets/diagram/diagram.css");
 const JS: &str = include_str!("../assets/diagram/diagram.js");
 /// maxGraph 0.25.1 (Apache-2.0)。jsDelivr が 1 ファイルにまとめたものをそのまま置いている
 const MAXGRAPH: &str = include_str!("../assets/diagram/maxgraph.esm.min.js");
-const PAGE_URL: &str = "https://typball.wxsite/diagram/index.html";
+/// ページのパス ([`webpreview::origin`] の後ろに付ける)
+const PAGE_PATH: &str = "/diagram/index.html";
 /// ネットワーク図のアイコンの表示名と並び順 (セットと種類)。アイコンの中身は [`icons::ICONS`]
 const ICON_CATALOG: &str = include_str!("../assets/diagram/icons/catalog.json");
 /// アイコンを配る URL の先頭 (`<セット>/<種類>.svg`、`catalog.json`、`files.json` が続く)
@@ -101,9 +102,7 @@ impl DiagramEditor {
         let container = Panel::builder(parent).build();
         let sizer = BoxSizer::builder(Orientation::Vertical).build();
         let webview = if webpreview::available() {
-            let wv = WebView::builder(&container)
-                .with_backend(webpreview::backend())
-                .build();
+            let wv = webpreview::webview_builder(&container).build();
             wv.register_handler(webpreview::SCHEME, serve);
             wv.add_script_message_handler(MESSAGE_HANDLER);
             wv.enable_context_menu(false);
@@ -138,7 +137,7 @@ impl DiagramEditor {
         });
         this.bind_events();
         if let Some(wv) = this.webview {
-            wv.load_url(PAGE_URL);
+            wv.load_url(&format!("{}{PAGE_PATH}", webpreview::origin()));
         }
         this
     }

@@ -3,7 +3,8 @@
 //!
 //! 配信の仕組み: wxDragon の `register_handler` で独自スキーム `typball` を登録すると、wx (Edge) は
 //! それを仮想ホスト `https://typball.wxsite/` として扱い、そのホストへの要求を Rust のクロージャに
-//! 回してくる。ページ本体 (`/<文書番号>/index.html`)、同梱の CSS / JS (`/assets/...`)、文書の
+//! 回してくる。WebKit (macOS / Linux) には仮想ホストが無く、同じ内容を `typball://typball.wxsite/` で
+//! 配信する ([`origin`])。ページ本体 (`/<文書番号>/index.html`)、同梱の CSS / JS (`/assets/...`)、文書の
 //! フォルダにある画像 (`/<文書番号>/<相対パス>`) をすべてここから返すので、一時ファイルも HTTP
 //! サーバーも要らず、相対パスの画像はブラウザがページの URL 基準で解決してくれる。
 //!
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 use wxdragon::event::WebViewEvents;
 use wxdragon::ffi;
 use wxdragon::prelude::*;
-use wxdragon::widgets::webview::{WebView, WebViewBackend, WebViewHandlerResponse};
+use wxdragon::widgets::webview::{WebView, WebViewBackend, WebViewBuilder, WebViewHandlerResponse};
 
 use crate::editor::rgb;
 use crate::filetype::FileType;
@@ -40,7 +41,7 @@ use crate::settings::{self, MarkdownMode};
 use crate::site::{self, PageUrl, Project, Server, StartError};
 use crate::theme;
 
-/// 独自スキーム名。wx はこれを `https://<スキーム>.wxsite/` の仮想ホストにする
+/// 独自スキーム名。wx (Edge) はこれを `https://<スキーム>.wxsite/` の仮想ホストにする
 pub(crate) const SCHEME: &str = "typball";
 const HOST: &str = "typball.wxsite";
 /// ページ → Rust のメッセージ用オブジェクト名 (`window.typball_host.postMessage`)
@@ -166,12 +167,38 @@ pub fn available() -> bool {
     WebView::is_backend_available(backend())
 }
 
-pub(crate) fn backend() -> WebViewBackend {
+fn backend() -> WebViewBackend {
     if cfg!(windows) {
         WebViewBackend::Edge
     } else {
         WebViewBackend::WebKit
     }
+}
+
+/// 同梱のページを配信する URL の頭 (末尾の `/` は無い)。Edge は独自スキームを `https://typball.wxsite` の
+/// 仮想ホストにし、WebKit は独自スキームの URL (`typball://...`) をそのままハンドラに回す。WebKit で
+/// `https://typball.wxsite/...` を開くと、ハンドラではなくネットワークへ出ていく (何も表示されない)。
+/// ホスト名はどちらも同じにしてあるので、ページの中の `/assets/...` のようなパスはどちらでも通じる
+pub(crate) fn origin() -> String {
+    if cfg!(windows) {
+        format!("https://{HOST}")
+    } else {
+        format!("{SCHEME}://{HOST}")
+    }
+}
+
+/// 同梱のページを表示する WebView を作り始める (バックエンドの指定つき)。このあと `register_handler` で
+/// [`SCHEME`] を登録する。macOS の WebKit は作るときにしかスキームのハンドラを受け取らないので、
+/// 作る前にスキームを予約しておく (vendor/wxdragon-sys のパッチ。ほかの OS では何もしない)
+pub(crate) fn webview_builder(parent: &dyn WxWidget) -> WebViewBuilder<'_> {
+    static RESERVE: std::sync::Once = std::sync::Once::new();
+    RESERVE.call_once(|| {
+        if let Ok(scheme) = CString::new(SCHEME) {
+            // SAFETY: 終端つきの文字列を渡すだけ (wx 側が写しを持つ)
+            unsafe { ffi::wxd_WebView_ReserveScheme(scheme.as_ptr()) };
+        }
+    });
+    WebView::builder(parent).with_backend(backend())
 }
 
 impl WebPreview {
@@ -274,7 +301,7 @@ impl WebPreview {
         });
 
         let webview = if available() {
-            let wv = WebView::builder(&container).with_backend(backend()).build();
+            let wv = webview_builder(&container).build();
             wv.register_handler(SCHEME, serve);
             wv.add_script_message_handler(MESSAGE_HANDLER);
             wv.enable_context_menu(false);
@@ -485,7 +512,7 @@ impl WebPreview {
     }
 
     fn page_url(&self) -> String {
-        format!("https://{HOST}/{}/index.html", self.id)
+        format!("{}/{}/index.html", origin(), self.id)
     }
 
     /// バーのモードの一覧 (サイトのプロジェクトが見つかったときだけある)
@@ -929,11 +956,9 @@ pub fn run_script_async(wv: &WebView, js: &str) {
 }
 
 pub(crate) fn set_clipboard_text(text: &str) {
-    let clipboard = Clipboard::get();
-    if clipboard.open() {
-        clipboard.set_text(text);
-        clipboard.close();
-    }
+    // set_text は自分でクリップボードを開いて閉じる。先に open しておくと二重に開くことになり、
+    // macOS と Linux の wx は「clipboard already open」で失敗する (何もコピーされない)
+    Clipboard::get().set_text(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,8 +1049,7 @@ impl PdfExport {
                 export: true,
             },
         );
-        let webview = WebView::builder(parent)
-            .with_backend(backend())
+        let webview = webview_builder(parent)
             .with_size(Size::new(800, 600))
             .build();
         webview.register_handler(SCHEME, serve);
@@ -1034,7 +1058,7 @@ impl PdfExport {
         let job = Rc::new(PdfExport { id });
         let out = out.display().to_string();
         let done = Rc::new(RefCell::new(Some(done)));
-        let url = format!("https://{HOST}/{id}/index.html");
+        let url = format!("{}/{id}/index.html", origin());
         let started = Cell::new(false);
         // 印刷は、ページが「描き終えた」("rendered") と知らせてきてから: Mermaid の図は読み込みの後で描かれる。
         // 知らせが来ないとき (ページのスクリプトが動かなかったとき) に待ち続けないよう、読み込みの 10 秒後にも
@@ -1137,7 +1161,8 @@ fn print_to_pdf(
 // 配信
 // ---------------------------------------------------------------------------
 
-/// 仮想ホストへの要求に応える (wx のハンドラから。`uri` は `https://typball.wxsite/...` か `typball:...`)
+/// 仮想ホストへの要求に応える (wx のハンドラから。`uri` は `https://typball.wxsite/...` か
+/// `typball://typball.wxsite/...`)
 fn serve(uri: &str) -> Option<WebViewHandlerResponse> {
     let path = request_path(uri)?;
     let (first, rest) = match path.trim_start_matches('/').split_once('/') {
@@ -1366,6 +1391,10 @@ mod tests {
     fn request_paths() {
         assert_eq!(
             request_path("https://typball.wxsite/7/img/a.png?v=3"),
+            Some("/7/img/a.png")
+        );
+        assert_eq!(
+            request_path("typball://typball.wxsite/7/img/a.png?v=3"),
             Some("/7/img/a.png")
         );
         assert_eq!(request_path("typball:7/index.html"), Some("7/index.html"));

@@ -46,6 +46,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 encoding_rs = "0.8"
 chardetng = "0.1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 設定 → 関連付け に出す書類のアイコンの見本 (.app の doc-*.icns の中身は PNG)。Typst の依存にも入っている
+png = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 # WebView2 の自前ローダー (レジストリ・LoadLibrary・CoTaskMemAlloc・バージョン情報、MinGW のみ) と、
 # 開発サーバーの子プロセスを親と道連れにするジョブオブジェクト、検索バーの入力欄への WM_CUT などの送信 (editmenu.rs)、

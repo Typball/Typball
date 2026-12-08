@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Typball.app の Info.plist のひな形。ci.yml / release.yml が __VERSION__ を版の番号に置き換えて
+  Typball.app の Info.plist のひな形。ci.yml / release.yml / build.sh が __VERSION__ を版の番号に置き換えて
   Typball.app/Contents/Info.plist に置く。
 
   CFBundleDocumentTypes が「Typball で開ける書類の種類」の宣言で、これがあると Finder の

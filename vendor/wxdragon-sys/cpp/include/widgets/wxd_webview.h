@@ -137,6 +137,8 @@ WXD_EXPORTED bool wxd_WebView_IsBackendAvailable(const char* backend);
 // Typball patch: run a script without waiting for its result. wxWebView::RunScript() waits in a
 // `while (...) wxYield();` loop, which never ends when the backend cannot deliver the result
 // (e.g. WebView2 while a page is loading and a menu is open), freezing the application.
+// On macOS the script goes straight to WKWebView: wx wraps it in eval(), which a page whose
+// Content-Security-Policy lacks 'unsafe-eval' refuses (the script then silently does not run).
 WXD_EXPORTED void wxd_WebView_RunScriptAsync(wxd_WebView_t* self, const char* javascript);
 
 // Typball patch: save the current page as PDF (WebView2 PrintToPdf). `paper` is
@@ -147,6 +149,14 @@ typedef void (*wxd_WebView_PdfSavedCallback)(void* user_data, bool ok);
 WXD_EXPORTED bool wxd_WebView_PrintToPdf(wxd_WebView_t* self, const char* path, int paper,
                                          bool landscape, wxd_WebView_PdfSavedCallback callback,
                                          void* user_data);
+
+// Typball patch: make wxd_WebView_RegisterHandler work for `scheme` on macOS. WKWebView only
+// takes scheme handlers while it is being created, so a handler registered afterwards (the only
+// way wxd_WebView_Create allows) is never asked. Web views created after this call are created
+// in two steps with a placeholder for `scheme`, which wxd_WebView_RegisterHandler then fills in.
+// Pages are served as `<scheme>://...` there (not as `https://<scheme>.wxsite/...` as by Edge).
+// Does nothing on the other platforms, where registering after creation works.
+WXD_EXPORTED void wxd_WebView_ReserveScheme(const char* scheme);
 
 #ifdef __cplusplus
 }

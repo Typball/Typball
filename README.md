@@ -489,6 +489,31 @@ build.cmd のメッセージは英語です。cmd.exe は非 ASCII 文字を含�
 | `TYPBALL_PROFILE` | `debug` | debug ビルドにする (既定は release) |
 | `TYPBALL_DRY_RUN` | `1` | インストールとビルドを実行せず、実行するコマンドを表示するだけにする |
 
+### macOS / Linux (build.sh)
+
+リポジトリ直下の [`build.sh`](build.sh) を実行すると、macOS (Intel / Apple Silicon) では `dist/Typball.app`、
+Linux では `dist/Typball` ができます。足りない開発ツールは自動的にインストールします。
+
+```bash
+./build.sh
+```
+
+| 必要なもの | 導入方法 (無い場合は build.sh が実行) | 備考 |
+|---|---|---|
+| Rust | [rustup](https://rustup.rs) の公式インストーラー | `~/.cargo` に入る。その後 `stable` ツールチェーンを最新にしてビルドに使う |
+| C/C++ コンパイラ (macOS) | `xcode-select --install` | Xcode Command Line Tools。macOS のダイアログで「インストール」を選ぶ |
+| CMake (macOS) | Homebrew があれば `brew install cmake` | 無ければ Kitware 公式の配布物を取得し (SHA-256 を照合)、`~/Library/Caches/Typball` に展開して使う。管理者権限は不要 |
+| コンパイラ・CMake・GTK3・WebKitGTK など (Linux) | `apt-get` / `dnf` / `pacman` | 入っていないパッケージだけを `sudo` で入れる。Debian / Ubuntu の一覧は下の「手動でビルドする」と同じ (+ `curl`・`libssl-dev`) |
+
+macOS では、選択中の開発ツール (`xcode-select -p`) で C++ がコンパイルできないとき (Xcode のライセンスに未同意など) は、
+そのビルドに限って Command Line Tools (`/Library/Developer/CommandLineTools`) を使います。
+Command Line Tools に古い版の空の `usr/include/c++/v1` が残っていて `<cstdio>` などが見つからない場合も、
+そのビルドに限って SDK の libc++ ヘッダーを先に探させて回避します (どちらも、直し方をメッセージに出します)。
+`Typball.app` の Info.plist は [`installer/macos/Info.plist`](installer/macos/Info.plist) から作ります。
+
+環境変数は build.cmd と同じ `TYPBALL_PROFILE` (`debug`) と `TYPBALL_DRY_RUN` (`1`) が使えます。
+Fedora (`dnf`) と Arch (`pacman`) のパッケージ一覧は CI では確かめていません。
+
 ### 手動でビルドする
 
 ```bash

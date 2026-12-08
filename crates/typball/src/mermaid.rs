@@ -7,7 +7,7 @@
 //! 2. まだ描いていないコードは、見えない WebView に読み込んだ Mermaid (`assets/mermaid/`) に描かせる
 //!    ([`render_pending`])。結果の SVG はコードごとに覚える。
 //! 3. 描けたコードについて、「このコードのコードブロックはこの SVG の画像にする」という表示ルールを
-//!    本文の先頭に差し込む ([`prelude`]。`typball_core::set_prelude_hook`)。プレビュー・書き出し・
+//!    本文の前の 1 行として差し込む ([`prelude`]。`typball_core::set_prelude_hook`)。プレビュー・書き出し・
 //!    プレビューウィンドウのどのコンパイルにも同じように効く。
 //! 4. 新しく描けたら知らせて ([`on_rendered`])、開いている Typst のプレビューを組み直す。
 //!
@@ -33,7 +33,8 @@ use crate::webpreview::{self, run_script_async};
 
 const HTML: &str = include_str!("../assets/mermaid/render.html");
 const JS: &str = include_str!("../assets/mermaid/render.js");
-const PAGE_URL: &str = "https://typball.wxsite/mermaid/render.html";
+/// ページのパス ([`webpreview::origin`] の後ろに付ける)
+const PAGE_PATH: &str = "/mermaid/render.html";
 const MESSAGE_HANDLER: &str = "typball_host";
 /// 覚えておく図の数。超えたら全部忘れる (開いている文書の分は、次のコンパイルで描き直される)
 const CACHE_LIMIT: usize = 300;
@@ -107,7 +108,7 @@ fn typst_string(text: &str) -> String {
     out
 }
 
-/// 本文の先頭に差し込む表示ルール。描けている Mermaid のコードブロックを SVG の画像に置き換える。
+/// 本文の前に差し込む表示ルール (1 行)。描けている Mermaid のコードブロックを SVG の画像に置き換える。
 /// まだ描いていないコードは、描く待ちの一覧に入れる
 fn prelude(source: &str) -> String {
     let codes = blocks(source);
@@ -261,8 +262,7 @@ pub fn release(parent: &Panel) {
 
 impl Renderer {
     fn new(parent: &Panel) -> Rc<Renderer> {
-        let webview = WebView::builder(parent)
-            .with_backend(webpreview::backend())
+        let webview = webpreview::webview_builder(parent)
             .with_size(Size::new(800, 600))
             .build();
         webview.register_handler(webpreview::SCHEME, serve);
@@ -283,7 +283,7 @@ impl Renderer {
             };
             this.handle_message(&message);
         });
-        webview.load_url(PAGE_URL);
+        webview.load_url(&format!("{}{PAGE_PATH}", webpreview::origin()));
         renderer
     }
 
@@ -383,7 +383,7 @@ mod tests {
         assert!(prelude.starts_with("#show raw.where(lang: \"mermaid\")"));
         assert!(!prelude.contains('\n'), "the prelude must stay on one line");
         // 前置きを付けた本文がそのまま組める (図になったコードブロックは画像)
-        let ok = format!("{prelude}```mermaid\n{code}\n```\n");
+        let ok = format!("{prelude}\n```mermaid\n{code}\n```\n");
         let (doc, diagnostics) = typball_core::compile_doc(&ok, None);
         assert!(doc.is_some(), "{diagnostics:?}");
     }

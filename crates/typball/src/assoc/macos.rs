@@ -10,7 +10,7 @@
 //! - .app として動いていないとき (cargo run で作った実行ファイルを直接動かしたとき) はバンドル ID が無く、
 //!   関連付けられない
 //! - 「解除」に当たる操作は無い (必ず何かのアプリが既定になる) ので、テキストエディットに戻す
-//! - 書類のアイコンは .app の中の icns で決まり、利用者ごとには変えられない
+//! - 書類のアイコンは .app の中の icns で決まり、利用者ごとには変えられない (設定画面には見本だけ出す)
 //!
 //! 使っている LS* / UTType* の関数は macOS 12 で非推奨になったが、置き換えの NSWorkspace の API は
 //! Objective-C からしか呼べないので、C の関数のままにしている。
@@ -261,10 +261,145 @@ pub fn unregister(kind: Kind) -> Result<(), String> {
 
 pub fn open_system_settings() {}
 
-pub fn icon_rgba(_kind: Kind, _icon: &Icon, _size: u32) -> Option<Vec<u8>> {
-    None
+/// 書類のアイコンの見本。.app の Contents/Resources にある doc-<拡張子>.icns (Info.plist の
+/// CFBundleTypeIconFile が指すもの) から取り出す。アイコンは選べないので `_icon` は見ない。
+/// .app として動いていないときは None
+pub fn icon_rgba(kind: Kind, _icon: &Icon, size: u32) -> Option<Vec<u8>> {
+    let path = bundle_path()?
+        .join("Contents/Resources")
+        .join(format!("doc-{}.icns", kind.ext()));
+    icns_rgba(&std::fs::read(path).ok()?, size)
+}
+
+/// icns の中から `size` 以上でいちばん小さい画像 (無ければいちばん大きい画像) を選び、`size` × `size` の RGBA にする。
+/// icns は「種類 4 バイト + 長さ 4 バイト (ビッグエンディアン、この 8 バイトを含む) + 中身」の並びで、
+/// 今の書き出し (design/icons/export_icons.py) の中身はどれも PNG。PNG でないものは読み飛ばす
+fn icns_rgba(icns: &[u8], size: u32) -> Option<Vec<u8>> {
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if size == 0 || icns.get(..4)? != b"icns" {
+        return None;
+    }
+    let be32 = |bytes: &[u8]| bytes.try_into().ok().map(u32::from_be_bytes);
+    let mut best: Option<(u32, &[u8])> = None;
+    let mut rest = icns.get(8..)?;
+    while rest.len() >= 8 {
+        let len = be32(&rest[4..8])? as usize;
+        if len < 8 || len > rest.len() {
+            break;
+        }
+        let body = &rest[8..len];
+        rest = &rest[len..];
+        // PNG の幅は IHDR の先頭 (シグネチャ 8 + 長さ 4 + "IHDR" 4 の次)
+        if !body.starts_with(PNG_MAGIC) {
+            continue;
+        }
+        let Some(width) = body.get(16..20).and_then(be32) else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((now, _)) if now < size => width > now,
+            Some((now, _)) => width >= size && width < now,
+        };
+        if better {
+            best = Some((width, body));
+        }
+    }
+    let (pixels, width, height) = decode_png(best?.1)?;
+    (width == height).then(|| resample(&pixels, width as usize, size as usize))
+}
+
+/// PNG を 8 ビットの RGBA にする
+fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    // パレット・16 ビット・tRNS をほどいて、8 ビットの Gray / GrayAlpha / Rgb / Rgba のどれかにする
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => buf
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    (rgba.len() == info.width as usize * info.height as usize * 4).then_some((
+        rgba,
+        info.width,
+        info.height,
+    ))
+}
+
+/// 正方形の RGBA を面積平均で `dst` × `dst` にする (縁が黒ずまないよう、色はアルファで重み付けして平均する)。
+/// appicon.rs にも同じ処理があるが、このモジュールは他のモジュールに依存させないので (assoc.rs)、ここにも持つ
+fn resample(src: &[u8], src_size: usize, dst: usize) -> Vec<u8> {
+    if dst == src_size {
+        return src.to_vec();
+    }
+    let scale = src_size as f64 / dst as f64;
+    let mut out = vec![0u8; dst * dst * 4];
+    for dy in 0..dst {
+        let (y0, y1) = (dy as f64 * scale, (dy + 1) as f64 * scale);
+        for dx in 0..dst {
+            let (x0, x1) = (dx as f64 * scale, (dx + 1) as f64 * scale);
+            let (mut color, mut alpha, mut area) = ([0.0f64; 3], 0.0f64, 0.0f64);
+            for sy in y0.floor() as usize..(y1.ceil() as usize).min(src_size) {
+                let wy = y1.min(sy as f64 + 1.0) - y0.max(sy as f64);
+                for sx in x0.floor() as usize..(x1.ceil() as usize).min(src_size) {
+                    let w = wy * (x1.min(sx as f64 + 1.0) - x0.max(sx as f64));
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let p = &src[(sy * src_size + sx) * 4..][..4];
+                    let a = p[3] as f64 / 255.0;
+                    for c in 0..3 {
+                        color[c] += p[c] as f64 * a * w;
+                    }
+                    alpha += a * w;
+                    area += w;
+                }
+            }
+            let o = &mut out[(dy * dst + dx) * 4..][..4];
+            if alpha > 0.0 {
+                for c in 0..3 {
+                    o[c] = (color[c] / alpha).round().clamp(0.0, 255.0) as u8;
+                }
+                o[3] = (alpha / area * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 pub fn custom_icon_value(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icns_rgba_reads_the_document_icons() {
+        let icns = include_bytes!("../../assets/icons/doc-typ.icns");
+        // 32 は icns にそのままある大きさ、48 は 64 から縮める大きさ
+        for size in [32u32, 48] {
+            let rgba = icns_rgba(icns, size).expect("decode");
+            assert_eq!(rgba.len(), (size * size * 4) as usize);
+            // 書類の絵は真ん中が不透明で、四隅は透明
+            let alpha = |x: u32, y: u32| rgba[((y * size + x) * 4 + 3) as usize];
+            assert_eq!(alpha(size / 2, size / 2), 255);
+            assert_eq!(alpha(0, 0), 0);
+        }
+        assert!(icns_rgba(b"not an icns file", 32).is_none());
+        assert!(icns_rgba(icns, 0).is_none());
+    }
 }

@@ -4,6 +4,53 @@
 #include <wx/dnd.h>
 #include <wx/tokenzr.h>
 
+// Typball patch: wxd_DragResult (WXD_DRAG_NONE = 0, COPY = 1, ...) and wxDragResult (wxDragError = 0,
+// wxDragNone = 1, wxDragCopy = 2, ...) are numbered differently, so a cast turns the "copy" a callback
+// returns into wxDragNone and the drop is refused (macOS, GTK). Convert by name, like wxd_DropSource_DoDragDrop.
+namespace {
+
+wxd_DragResult
+wxd_drag_result_from_wx(wxDragResult result)
+{
+    switch (result) {
+    case wxDragNone:
+        return WXD_DRAG_NONE;
+    case wxDragCopy:
+        return WXD_DRAG_COPY;
+    case wxDragMove:
+        return WXD_DRAG_MOVE;
+    case wxDragLink:
+        return WXD_DRAG_LINK;
+    case wxDragCancel:
+        return WXD_DRAG_CANCEL;
+    case wxDragError:
+    default:
+        return WXD_DRAG_ERROR;
+    }
+}
+
+wxDragResult
+wxd_drag_result_to_wx(wxd_DragResult result)
+{
+    switch (result) {
+    case WXD_DRAG_NONE:
+        return wxDragNone;
+    case WXD_DRAG_COPY:
+        return wxDragCopy;
+    case WXD_DRAG_MOVE:
+        return wxDragMove;
+    case WXD_DRAG_LINK:
+        return wxDragLink;
+    case WXD_DRAG_CANCEL:
+        return wxDragCancel;
+    case WXD_DRAG_ERROR:
+    default:
+        return wxDragError;
+    }
+}
+
+} // namespace
+
 // Full-featured text drop target implementation
 class WxdTextDropTargetFull : public wxTextDropTarget {
 public:
@@ -32,8 +79,8 @@ public:
     {
         if (m_onEnter) {
             wxd_DragResult result =
-                m_onEnter(x, y, static_cast<wxd_DragResult>(defResult), m_userData);
-            return static_cast<wxDragResult>(result);
+                m_onEnter(x, y, wxd_drag_result_from_wx(defResult), m_userData);
+            return wxd_drag_result_to_wx(result);
         }
         return wxTextDropTarget::OnEnter(x, y, defResult);
     }
@@ -43,8 +90,8 @@ public:
     {
         if (m_onDragOver) {
             wxd_DragResult result =
-                m_onDragOver(x, y, static_cast<wxd_DragResult>(defResult), m_userData);
-            return static_cast<wxDragResult>(result);
+                m_onDragOver(x, y, wxd_drag_result_from_wx(defResult), m_userData);
+            return wxd_drag_result_to_wx(result);
         }
         return wxTextDropTarget::OnDragOver(x, y, defResult);
     }
@@ -78,8 +125,8 @@ public:
         // If the base implementation succeeded and we have custom handler
         if (baseResult != wxDragNone && m_onData) {
             wxd_DragResult result =
-                m_onData(x, y, static_cast<wxd_DragResult>(defResult), m_userData);
-            return static_cast<wxDragResult>(result);
+                m_onData(x, y, wxd_drag_result_from_wx(defResult), m_userData);
+            return wxd_drag_result_to_wx(result);
         }
 
         return baseResult;
@@ -134,8 +181,8 @@ public:
     {
         if (m_onEnter) {
             wxd_DragResult result =
-                m_onEnter(x, y, static_cast<wxd_DragResult>(defResult), m_userData);
-            return static_cast<wxDragResult>(result);
+                m_onEnter(x, y, wxd_drag_result_from_wx(defResult), m_userData);
+            return wxd_drag_result_to_wx(result);
         }
         return wxFileDropTarget::OnEnter(x, y, defResult);
     }
@@ -145,8 +192,8 @@ public:
     {
         if (m_onDragOver) {
             wxd_DragResult result =
-                m_onDragOver(x, y, static_cast<wxd_DragResult>(defResult), m_userData);
-            return static_cast<wxDragResult>(result);
+                m_onDragOver(x, y, wxd_drag_result_from_wx(defResult), m_userData);
+            return wxd_drag_result_to_wx(result);
         }
         return wxFileDropTarget::OnDragOver(x, y, defResult);
     }
@@ -180,8 +227,8 @@ public:
         // If the base implementation succeeded and we have custom handler
         if (baseResult != wxDragNone && m_onData) {
             wxd_DragResult result =
-                m_onData(x, y, static_cast<wxd_DragResult>(defResult), m_userData);
-            return static_cast<wxDragResult>(result);
+                m_onData(x, y, wxd_drag_result_from_wx(defResult), m_userData);
+            return wxd_drag_result_to_wx(result);
         }
 
         return baseResult;
