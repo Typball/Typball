@@ -135,6 +135,8 @@ struct EolShown {
     dark: bool,
 }
 
+// 使うのは macOS だけ (`EolField::follow_text_colour`)
+#[cfg(target_os = "macos")]
 impl EolShown {
     /// 2 種類以上の改行コードが混ざっているか
     fn mixed(&self) -> bool {
