@@ -430,6 +430,8 @@ goto_prompt = "Line number (1 - {max}):"
 title = "Preview"
 edit = "&Edit"
 edit_tip = "Open this file in the editor (closes this window)"
+menu_edit = "Open in &Editor\tCtrl+E"
+menu_close = "&Close Window\tCtrl+W"
 
 [console]
 hint = "Compiler / converter output appears here. Double-click a line with line:column to jump there."

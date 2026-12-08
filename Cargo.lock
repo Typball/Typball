@@ -3294,6 +3294,7 @@ dependencies = [
  "embed-manifest",
  "embed-resource",
  "encoding_rs",
+ "png",
  "pulldown-cmark",
  "self-replace",
  "semver",

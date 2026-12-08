@@ -136,6 +136,7 @@ fn line_ending_of(stc: &StyledTextCtrl, line: i32, count: i32) -> Option<LineEnd
 }
 
 /// 記号を描くときの寸法 (px)。半角 1 文字の幅と行の高さから決める (ズームにも付いていく)
+#[derive(Clone, Copy)]
 struct Metrics {
     /// 半角 1 文字の幅
     cell: i32,
@@ -143,6 +144,19 @@ struct Metrics {
     thin: i32,
     /// 矢じりの大きさ
     head: i32,
+}
+
+impl Metrics {
+    /// 論理ピクセルの寸法を、画面の実ピクセルの寸法にする ([`crate::theme::pixel_scale`])。
+    /// 矢じりは実ピクセルの幅から決め直す (論理ピクセルで決めてから掛けるより細かく取れる)
+    fn in_pixels(self, scale: i32) -> Metrics {
+        let cell = self.cell * scale;
+        Metrics {
+            cell,
+            thin: self.thin * scale,
+            head: (cell * 3 / 8).max(2),
+        }
+    }
 }
 
 /// 文字の幅 (px) の控え。エディタの既定のスタイルで 1 文字ずつ測ったもの (下の「位置の求め方」)。
@@ -553,11 +567,14 @@ pub fn paint(
     }
     let cell = widths.of(stc, ' ').max(3);
     let thin = stc.from_dip_int(1).max(1);
-    let m = Metrics {
+    // 寸法と座標は論理ピクセルで求め (Scintilla が返すのは論理ピクセル)、描くときに実ピクセルへ直す
+    let logical = Metrics {
         cell,
         thin,
         head: (cell * 3 / 8).max(2),
     };
+    let scale = crate::theme::pixel_scale(dc);
+    let m = logical.in_pixels(scale);
     let tab_px = (widths.of(stc, ' ').max(1)) * e.tab_cols();
     let colours = crate::editor::colors();
     let rgb = crate::editor::rgb;
@@ -569,6 +586,11 @@ pub fn paint(
         .sum();
     let size = stc.get_client_size();
     dc.set_clipping_region(margins, 0, (size.width - margins).max(0), size.height);
+    // ここから先は実ピクセルの座標で描く (終わりに戻す)
+    let unscaled = dc.get_user_scale();
+    if scale > 1 {
+        dc.set_user_scale(unscaled.0 / scale as f64, unscaled.1 / scale as f64);
+    }
     dc.set_brush(rgb(colours.mark), BrushStyle::Transparent);
     // ペンは変わるときだけ作り直す
     let current_pen = Cell::new((u32::MAX, 0));
@@ -695,7 +717,7 @@ pub fn paint(
                         end,
                         x0,
                         tab_px,
-                        cell: m.cell,
+                        cell: logical.cell,
                         key,
                         need_end: draw_end,
                     },
@@ -714,7 +736,7 @@ pub fn paint(
                 end,
                 x0,
                 tab_px,
-                cell: m.cell,
+                cell: logical.cell,
                 key: 0,
                 need_end: end_visible,
             };
@@ -869,10 +891,10 @@ pub fn paint(
                     &pen,
                     colours.mark,
                     mark.kind,
-                    x,
-                    y,
-                    mark.width,
-                    height,
+                    x * scale,
+                    y * scale,
+                    mark.width * scale,
+                    height * scale,
                 );
             }
         }
@@ -890,10 +912,24 @@ pub fn paint(
                         different_colour(eol)
                     };
                     pen(colour, 1);
-                    draw_line_ending(dc, &m, eol, x + m.thin, y, height);
+                    draw_line_ending(
+                        dc,
+                        &m,
+                        eol,
+                        (x + logical.thin) * scale,
+                        y * scale,
+                        height * scale,
+                    );
                 }
                 None => {
-                    draw_eof(dc, stc, settings, &m, x, y, height);
+                    // 札は文字を描くので、論理ピクセルの座標のまま描く (文字の大きさが拡大率に付いてくる)
+                    if scale > 1 {
+                        dc.set_user_scale(unscaled.0, unscaled.1);
+                    }
+                    draw_eof(dc, stc, settings, &logical, x, y, height);
+                    if scale > 1 {
+                        dc.set_user_scale(unscaled.0 / scale as f64, unscaled.1 / scale as f64);
+                    }
                     // draw_eof はペンを替える
                     current_pen.set((u32::MAX, 0));
                 }
@@ -902,6 +938,9 @@ pub fn paint(
         if uncache {
             cache.lines.remove(&line);
         }
+    }
+    if scale > 1 {
+        dc.set_user_scale(unscaled.0, unscaled.1);
     }
     dc.destroy_clipping_region();
     WIDTHS.set(widths);

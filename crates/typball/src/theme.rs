@@ -474,3 +474,21 @@ pub fn show_drag_cursor(cursor: Option<&Cursor>) {
         wxdragon::cursor::begin_busy_cursor(Some(c));
     }
 }
+
+/// 論理ピクセル 1 つが画面の実ピクセルいくつぶんか (macOS の Retina と GTK の HiDPI は 2、ほかは 1)。
+///
+/// Windows は DC の座標がそのまま実ピクセルで、拡大率 200% なら文字の幅も線の太さも 2 倍の数字に
+/// なるので、エディタの記号やルーラーの印は実ピクセルの細かさで描かれる。macOS と GTK は DC の座標が
+/// 論理ピクセル (ポイント) で、そのまま描くと Retina でも 2×2 画素の粗い升目になる: 半角の幅は 6 しか
+/// なく、改行の矢じりは 2 段で、斜めの線が階段に見えて矢印の形が分からない。そこで画素を 1 つずつ
+/// 打って描く絵は、DC の拡大率を 1/2 にして (`set_user_scale`) 実ピクセルの座標で描く
+pub fn pixel_scale(dc: &impl DeviceContext) -> i32 {
+    let scale = dc.get_content_scale_factor();
+    let whole = scale.round();
+    // 半端な倍率 (あるとすれば 1.5 など) は、座標が画素の境目に乗らないので使わない
+    if whole >= 2.0 && (scale - whole).abs() < 0.01 {
+        whole as i32
+    } else {
+        1
+    }
+}

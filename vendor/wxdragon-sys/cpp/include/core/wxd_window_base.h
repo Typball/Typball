@@ -16,6 +16,12 @@ WXD_EXPORTED void
 wxd_Window_Fit(wxd_Window_t* window);
 WXD_EXPORTED void
 wxd_Window_Layout(wxd_Window_t* window);
+
+// Typball patch: wxWindow::FitInside(). Sets the virtual size of the window to the minimal size
+// of its sizer, so that a scrolled window shows scrollbars for the content it has now. wx only
+// does this by itself when the window is resized.
+WXD_EXPORTED void
+wxd_Window_FitInside(wxd_Window_t* window);
 WXD_EXPORTED wxd_Size
 wxd_Window_GetBestSize(wxd_Window_t* window);
 WXD_EXPORTED void

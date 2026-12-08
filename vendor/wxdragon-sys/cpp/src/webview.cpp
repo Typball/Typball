@@ -15,6 +15,17 @@
 // Typball patch: wxd_WebView_PrintToPdf
 #include "wx/cmndata.h"
 #include <memory>
+// Typball patch: wxd_WebView_ReserveScheme
+#include <map>
+#include <utility>
+#include <vector>
+// Typball patch: wxd_WebView_RunScriptAsync and WxdMacWebView on macOS
+#ifdef __WXOSX__
+#include "wx/osx/webview_webkit.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 
 // Custom scheme handler that bridges wxWebViewHandler::GetFile to a Rust callback.
 // We override GetFile rather than StartRequest because the base StartRequest
@@ -75,7 +86,108 @@ private:
     void* m_userdata;
 };
 
+// Typball patch: see wxd_webview.h (wxd_WebView_ReserveScheme)
+#ifdef __WXOSX__
+namespace {
+
+class WxdDeferredWebViewHandler;
+
+std::vector<wxString>&
+WxdReservedSchemes()
+{
+    static std::vector<wxString> schemes;
+    return schemes;
+}
+
+std::map<std::pair<wxWebView*, wxString>, WxdDeferredWebViewHandler*>&
+WxdDeferredHandlers()
+{
+    static std::map<std::pair<wxWebView*, wxString>, WxdDeferredWebViewHandler*> handlers;
+    return handlers;
+}
+
+// Registered before wxWebView::Create() in place of the real handler, which is only known
+// afterwards. The web view owns it, so it goes away (and forgets itself) with the web view.
+class WxdDeferredWebViewHandler : public wxWebViewHandler
+{
+public:
+    WxdDeferredWebViewHandler(const wxString& scheme, wxWebView* webview)
+        : wxWebViewHandler(scheme), m_webview(webview)
+    {
+        WxdDeferredHandlers()[std::make_pair(webview, scheme)] = this;
+    }
+
+    ~WxdDeferredWebViewHandler() override
+    {
+        WxdDeferredHandlers().erase(std::make_pair(m_webview, GetName()));
+    }
+
+    void SetTarget(wxSharedPtr<wxWebViewHandler> target) { m_target = target; }
+
+    wxFSFile* GetFile(const wxString& uri) override
+    {
+        return m_target ? m_target->GetFile(uri) : nullptr;
+    }
+
+private:
+    wxWebView* m_webview;
+    wxSharedPtr<wxWebViewHandler> m_target;
+};
+
+// Typball patch: the web view wxd_WebView_Create makes on macOS. wx sends Cmd+C / Cmd+X pressed
+// in the web view to wxWebView::Copy() / Cut(), which run `document.execCommand(...)` through
+// eval(). A page whose Content-Security-Policy has no 'unsafe-eval' refuses that, and wx shows
+// "Error running JavaScript: EvalError ..." instead of copying. Do what wxWebViewWebKit::Paste()
+// already does: send the standard action to the WKWebView.
+class WxdMacWebView : public wxWebViewWebKit
+{
+public:
+    explicit WxdMacWebView(const wxWebViewConfiguration& config) : wxWebViewWebKit(config) {}
+
+    void Copy() override { SendAction("copy:"); }
+    void Cut() override { SendAction("cut:"); }
+
+private:
+    void SendAction(const char* action)
+    {
+        void* native = GetNativeBackend();
+        Class appClass = objc_getClass("NSApplication");
+        if (!native || !appClass)
+            return;
+        typedef id (*SharedApplication)(Class, SEL);
+        id app = ((SharedApplication)objc_msgSend)(appClass, sel_registerName("sharedApplication"));
+        if (!app)
+            return;
+        // [NSApp sendAction:action to:nil from:webView]: goes to the first responder
+        typedef BOOL (*SendActionToFrom)(id, SEL, SEL, id, id);
+        ((SendActionToFrom)objc_msgSend)(app, sel_registerName("sendAction:to:from:"),
+                                         sel_registerName(action), nullptr, (id)native);
+    }
+};
+
+} // namespace
+#endif // __WXOSX__
+
 extern "C" {
+
+// Typball patch: see wxd_webview.h
+WXD_EXPORTED void
+wxd_WebView_ReserveScheme(const char* scheme)
+{
+#ifdef __WXOSX__
+    if (!scheme || !scheme[0])
+        return;
+    const wxString name = wxString::FromUTF8(scheme);
+    for (const wxString& known : WxdReservedSchemes())
+    {
+        if (known == name)
+            return;
+    }
+    WxdReservedSchemes().push_back(name);
+#else
+    wxUnusedVar(scheme);
+#endif
+}
 
 WXD_EXPORTED wxd_WebView_t*
 wxd_WebView_Create(wxd_Window_t* parent, wxd_Id id, const char* url, wxd_Point pos, wxd_Size size,
@@ -88,6 +200,28 @@ wxd_WebView_Create(wxd_Window_t* parent, wxd_Id id, const char* url, wxd_Point p
     // On Windows, wxWebViewBackendDefault is "" which triggers Edge/IE auto-selection
     // On macOS/Linux, wxWebViewBackendDefault is "wxWebViewWebKit"
     wxString backendStr = (!backend || backend[0] == '\0') ? wxWebViewBackendDefault : wxString::FromUTF8(backend);
+
+#ifdef __WXOSX__
+    // Typball patch: create the WebKit view in two steps, as a WxdMacWebView (see above).
+    // WKWebView takes its scheme handlers at creation only, so the reserved schemes get a
+    // placeholder handler between the two steps.
+    if (backendStr == wxWebViewBackendWebKit)
+    {
+        wxWebView* deferred = new WxdMacWebView(wxWebView::NewConfiguration(backendStr));
+        for (const wxString& scheme : WxdReservedSchemes())
+        {
+            deferred->RegisterHandler(
+                wxSharedPtr<wxWebViewHandler>(new WxdDeferredWebViewHandler(scheme, deferred)));
+        }
+        if (!deferred->Create(parentWin, id, urlStr, wxd_cpp_utils::to_wx(pos),
+                              wxd_cpp_utils::to_wx(size), style, nameStr))
+        {
+            delete deferred;
+            return nullptr;
+        }
+        return (wxd_WebView_t*)deferred;
+    }
+#endif
 
     wxWebView* webview = wxWebView::New(parentWin, id, urlStr, wxd_cpp_utils::to_wx(pos),
                                         wxd_cpp_utils::to_wx(size), backendStr, style,
@@ -671,8 +805,19 @@ wxd_WebView_RegisterHandler(wxd_WebView_t* self, const char* scheme,
     }
 
     wxString schemeStr = wxString::FromUTF8(scheme);
-    webview->RegisterHandler(wxSharedPtr<wxWebViewHandler>(
-        new WxdRustWebViewHandler(schemeStr, callback, free_data, drop_userdata, userdata)));
+    wxSharedPtr<wxWebViewHandler> handler(
+        new WxdRustWebViewHandler(schemeStr, callback, free_data, drop_userdata, userdata));
+#ifdef __WXOSX__
+    // Typball patch: a reserved scheme already has its placeholder installed in the web view
+    auto& deferred = WxdDeferredHandlers();
+    auto found = deferred.find(std::make_pair(webview, schemeStr));
+    if (found != deferred.end())
+    {
+        found->second->SetTarget(handler);
+        return;
+    }
+#endif
+    webview->RegisterHandler(handler);
 }
 
 // Native Backend
@@ -733,7 +878,25 @@ wxd_WebView_RunScriptAsync(wxd_WebView_t* self, const char* javascript)
     wxWebView* webview = (wxWebView*)self;
     if (!webview || !javascript)
         return;
+#ifdef __WXOSX__
+    // wxWebViewWebKit::RunScriptAsync() wraps the script in `eval("...")` to get at its result.
+    // A page whose Content-Security-Policy has no 'unsafe-eval' refuses that, so the script would
+    // silently not run. Nobody reads the result here, so hand the script to WKWebView as it is
+    // (plain C calls: this file is not Objective-C++).
+    void* native = webview->GetNativeBackend();
+    CFStringRef script =
+        CFStringCreateWithCString(kCFAllocatorDefault, javascript, kCFStringEncodingUTF8);
+    if (native && script)
+    {
+        typedef void (*EvaluateJavaScript)(id, SEL, CFStringRef, id);
+        ((EvaluateJavaScript)objc_msgSend)(
+            (id)native, sel_registerName("evaluateJavaScript:completionHandler:"), script, nullptr);
+    }
+    if (script)
+        CFRelease(script);
+#else
     webview->RunScriptAsync(wxString::FromUTF8(javascript));
+#endif
 }
 
 // Typball patch: see wxd_webview.h

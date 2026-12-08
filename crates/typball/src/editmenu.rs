@@ -108,11 +108,14 @@ impl EditItem {
             }
             EditTarget::Text(text) => {
                 let (from, to) = text.get_selection();
+                // 読み取り専用の欄 (コンソール) は、コピーとすべて選択だけ
+                let editable = text.is_editable();
                 match self {
-                    Self::Undo => text_can_undo(text),
+                    Self::Undo => editable && text_can_undo(text),
                     Self::Redo => false,
-                    Self::Cut | Self::Copy | Self::Delete => from != to,
-                    Self::Paste => true,
+                    Self::Copy => from != to,
+                    Self::Cut | Self::Delete => editable && from != to,
+                    Self::Paste => editable,
                     Self::SelectAll => !text.get_value().is_empty(),
                 }
             }
@@ -250,6 +253,10 @@ fn text_can_undo(_text: &TextCtrl) -> bool {
 
 #[cfg(not(windows))]
 fn text_apply(text: &TextCtrl, item: EditItem) {
+    // 読み取り専用の欄 (コンソール) は書き換えない
+    if !text.is_editable() && matches!(item, EditItem::Cut | EditItem::Paste | EditItem::Delete) {
+        return;
+    }
     let (from, to) = text.get_selection();
     let value = text.get_value();
     let selected = || -> String {
@@ -277,12 +284,9 @@ fn text_apply(text: &TextCtrl, item: EditItem) {
         }
         EditItem::Delete => text.remove(from, to),
         EditItem::Paste => {
-            let clipboard = Clipboard::get();
-            if clipboard.open() {
-                if let Some(s) = clipboard.get_text() {
-                    text.replace(from, to, &s);
-                }
-                clipboard.close();
+            // get_text は自分でクリップボードを開いて閉じる (先に open すると二重に開いて失敗する)
+            if let Some(s) = Clipboard::get().get_text() {
+                text.replace(from, to, &s);
             }
         }
         EditItem::SelectAll => text.select_all(),

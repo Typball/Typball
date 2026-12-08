@@ -729,8 +729,13 @@ mod tests {
 
     #[test]
     fn image_urls() {
-        let base = Path::new("C:\\docs\\post");
-        let c = ctx(Some(base));
+        // 文書のフォルダ (絶対パス) と、その親が URL でどう書かれるか。絶対パスの書き方は OS で違う
+        let (base, parent) = if cfg!(windows) {
+            ("C:\\docs\\post", "C:/docs")
+        } else {
+            ("/docs/post", "docs")
+        };
+        let c = ctx(Some(Path::new(base)));
         let out = render(
             "![a](img/a.png) ![b](/images/b.png) ![c](../c.png) ![d](https://x/y.png) ![e](C:\\e.png) ![f](<C:\\e f.png>)",
             &c,
@@ -738,10 +743,17 @@ mod tests {
         let body = &out.body;
         assert!(body.contains("src=\"img/a.png?v=3\""), "{body}");
         assert!(body.contains("src=\"/7/~root/images/b.png?v=3\""), "{body}");
-        assert!(body.contains("src=\"/7/~abs/C:/docs/c.png?v=3\""), "{body}");
+        assert!(
+            body.contains(&format!("src=\"/7/~abs/{parent}/c.png?v=3\"")),
+            "{body}"
+        );
         assert!(body.contains("src=\"https://x/y.png\""), "{body}");
-        assert!(body.contains("src=\"/7/~abs/C:/e.png?v=3\""), "{body}");
-        assert!(body.contains("src=\"/7/~abs/C:/e%20f.png?v=3\""), "{body}");
+        // ドライブ文字つきの絶対パスは Windows だけのもの (ほかの OS では `/` で始まるパスが絶対パスで、
+        // それはサイトのルート相対 (`~root`) として扱う)
+        if cfg!(windows) {
+            assert!(body.contains("src=\"/7/~abs/C:/e.png?v=3\""), "{body}");
+            assert!(body.contains("src=\"/7/~abs/C:/e%20f.png?v=3\""), "{body}");
+        }
     }
 
     #[test]

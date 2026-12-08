@@ -168,6 +168,8 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
         0
     };
     dc.set_pen(rgb(c.ruler_tick), 1, PenStyle::Solid);
+    // タブ位置の印を描く目盛りの x (印は目盛りと数字の後でまとめて描く)
+    let mut tab_stops = Vec::new();
     loop {
         let x = origin + col * unit;
         if x >= right {
@@ -183,18 +185,7 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
         };
         dc.draw_line(x, height - 1 - len, x, height - 1);
         if col > 0 && col % tab == 0 {
-            match tab_marks {
-                RulerTabs::None => {}
-                // 目盛りの上に、下向きの小さな三角 (下線から少し浮かせる)
-                RulerTabs::Arrow => {
-                    let rows = 3 * px;
-                    for row in 0..rows {
-                        let half = rows - 1 - row;
-                        let y = height - 1 - 2 * px - rows + row;
-                        dc.draw_line(x - half, y, x + half + 1, y);
-                    }
-                }
-            }
+            tab_stops.push(x);
         }
         if col % 10 == 0 && col > 0 {
             // 数字は目盛りの真上に、目盛りを中心にして置く。字が大きいので目盛りの上の方に重なるが、
@@ -204,6 +195,33 @@ fn paint_ruler(panel: &Panel, stc: &StyledTextCtrl) {
             dc.draw_text(&label, x - tw / 2, -px);
         }
         col += 1;
+    }
+
+    match tab_marks {
+        RulerTabs::None => {}
+        // 目盛りの上に、下向きの小さな三角 (下線から少し浮かせる)。1 段ずつ線を引いて描くので、
+        // 実ピクセルの座標で描く: Retina でも段が 1 画素ずつ細くなる (論理ピクセルのままだと 2×2 画素の
+        // 升目 3 段で、階段に見える)
+        RulerTabs::Arrow => {
+            let scale = theme::pixel_scale(&dc);
+            let unscaled = dc.get_user_scale();
+            if scale > 1 {
+                dc.set_user_scale(unscaled.0 / scale as f64, unscaled.1 / scale as f64);
+            }
+            let rows = 3 * px * scale;
+            let top = (height - 1 - 5 * px) * scale;
+            for x in tab_stops {
+                // 目盛り (太さは論理ピクセル 1 つ = 実ピクセル `scale` 個) を中心に、左右へ同じだけ開く
+                let x = x * scale;
+                for row in 0..rows {
+                    let half = rows - 1 - row;
+                    dc.draw_line(x - half, top + row, x + scale + half, top + row);
+                }
+            }
+            if scale > 1 {
+                dc.set_user_scale(unscaled.0, unscaled.1);
+            }
+        }
     }
 
     // キャレット位置の黒いマーカー (下半分、幅 5 DIP)

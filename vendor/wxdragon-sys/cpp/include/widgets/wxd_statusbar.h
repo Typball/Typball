@@ -34,4 +34,9 @@ wxd_StatusBar_SetStatusStyles(wxd_StatusBar_t* self, int count, const int* style
 WXD_EXPORTED void
 wxd_StatusBar_SetMinHeight(wxd_StatusBar_t* self, int height);
 
+// Typball patch: ステータスバーが今、欄の文字を描いている色。
+// macOS では前景色 (GetForegroundColour) ではなく、ウィンドウが手前かどうかで変わる専用の灰色で描く
+WXD_EXPORTED wxd_Colour_t
+wxd_StatusBar_GetTextColour(wxd_StatusBar_t* self);
+
 #endif // WXD_STATUSBAR_H

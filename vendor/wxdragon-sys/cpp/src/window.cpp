@@ -157,6 +157,16 @@ wxd_Window_Layout(wxd_Window_t* window)
     }
 }
 
+// Typball patch: see wxd_window_base.h
+WXD_EXPORTED void
+wxd_Window_FitInside(wxd_Window_t* window)
+{
+    wxWindow* win = (wxWindow*)window;
+    if (win) {
+        win->FitInside();
+    }
+}
+
 WXD_EXPORTED wxd_Size
 wxd_Window_GetBestSize(wxd_Window_t* window)
 {

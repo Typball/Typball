@@ -91,8 +91,8 @@ struct Session<'a> {
     main: Source,
     /// プロジェクトのルート (文書のあるフォルダ)。未保存の文書には無い
     root: Option<PathBuf>,
-    /// 本文の先頭に差し込んだ前置き ([`set_prelude_hook`]) の文字数。1 行目の診断の桁から引く
-    prelude_chars: usize,
+    /// 本文の前に差し込んだ前置き ([`set_prelude_hook`]) の行数 (0 か 1)。診断の行から引く
+    prelude_lines: usize,
 }
 
 /// 本文から前置きを作る関数 ([`set_prelude_hook`])
@@ -104,8 +104,9 @@ static PRELUDE_HOOK: OnceLock<PreludeHook> = OnceLock::new();
 ///
 /// Typball が文書に機能を足すための仕組み。GUI 側は、Mermaid のコードブロックを描いた図に置き換える
 /// 表示ルール (`#show raw.where(lang: "mermaid"): ...`) をここから入れる。関数は本文を受け取り、
-/// 前置きの Typst の記述を返す (要らなければ空)。前置きは**改行を含めてはいけない**: 本文の 1 行目の前に
-/// そのままつなぐので、行番号はずれず、1 行目の桁だけがずれる (診断の桁は直して出す)。
+/// 前置きの Typst の記述を返す (要らなければ空)。前置きは**改行を含めてはいけない**: 本文の前に、それだけの
+/// 1 行として置く (診断の行番号は、その 1 行ぶんを引いて出す)。本文の 1 行目と同じ行につなぐと、行頭で
+/// なければ働かない記法 (見出しの `=`、箇条書きの `-` や `+`) が 1 行目にあるとき、ただの文字になってしまう。
 /// プレビュー・書き出し・プレビューウィンドウのどのコンパイルにも同じように効く
 pub fn set_prelude_hook(hook: impl Fn(&str) -> String + Send + Sync + 'static) {
     let _ = PRELUDE_HOOK.set(Box::new(hook));
@@ -119,11 +120,8 @@ impl Engine {
             .get()
             .map(|hook| hook(source))
             .filter(|p| !p.is_empty() && !p.contains('\n'));
-        let (text, prelude_chars) = match &prelude {
-            Some(prelude) => (
-                std::borrow::Cow::Owned(format!("{prelude}{source}")),
-                prelude.chars().count(),
-            ),
+        let (text, prelude_lines) = match &prelude {
+            Some(prelude) => (std::borrow::Cow::Owned(format!("{prelude}\n{source}")), 1),
             None => (std::borrow::Cow::Borrowed(source), 0),
         };
         let main = {
@@ -135,18 +133,18 @@ impl Engine {
             }
             main.clone()
         };
-        self.resume(main, root, prelude_chars)
+        self.resume(main, root, prelude_lines)
     }
 
     /// コンパイル済みの本文とルートから World を作り直す (書き出しのときの診断用)
-    fn resume(&self, main: Source, root: Option<PathBuf>, prelude_chars: usize) -> Session<'_> {
+    fn resume(&self, main: Source, root: Option<PathBuf>, prelude_lines: usize) -> Session<'_> {
         self.files.lock().begin();
         Session {
             eng: self,
             library: current_library(),
             main,
             root,
-            prelude_chars,
+            prelude_lines,
         }
     }
 }
@@ -515,7 +513,7 @@ fn compile_document(source: &str, path: Option<&Path>) -> (Option<Document>, Vec
                 doc,
                 main: world.main,
                 root: world.root,
-                prelude_chars: world.prelude_chars,
+                prelude_lines: world.prelude_lines,
             };
             (Some(doc), diagnostics)
         }
@@ -593,8 +591,8 @@ pub struct Document {
     /// コンパイルした本文とルート (書き出しで出た診断の位置を求めるのに使う)
     main: Source,
     root: Option<PathBuf>,
-    /// 本文の先頭に差し込んだ前置きの文字数 (診断の桁を直すのに使う)
-    prelude_chars: usize,
+    /// 本文の前に差し込んだ前置きの行数 (診断の行を直すのに使う)
+    prelude_lines: usize,
 }
 
 /// PDF の書き出し設定
@@ -725,7 +723,7 @@ impl Document {
             tagged: settings.tagged || settings.pdfua,
             ..Default::default()
         };
-        let world = engine().resume(self.main.clone(), self.root.clone(), self.prelude_chars);
+        let world = engine().resume(self.main.clone(), self.root.clone(), self.prelude_lines);
         typst_pdf::pdf(&self.doc, &options).map_err(|errs| {
             errs.iter()
                 .map(|d| format_diag(&world, d, "error"))
@@ -822,11 +820,10 @@ fn diag_location(world: &Session, span: DiagSpan) -> Option<String> {
     let start = world.range(span)?.start;
     if id == world.main.id() {
         let (line, col) = world.main.lines().byte_to_line_column(start)?;
-        // 1 行目の前には前置きがつないである: その分を桁から引く (前置きの中の位置なら 1 桁目にする)
-        let col = if line == 0 {
-            col.saturating_sub(world.prelude_chars)
-        } else {
-            col
+        // 本文の前には前置きの行がある: その分を行から引く (前置きの中の位置なら、本文の頭にする)
+        let (line, col) = match line.checked_sub(world.prelude_lines) {
+            Some(line) => (line, col),
+            None => (0, 0),
         };
         return Some(format!("{}:{}: ", line + 1, col + 1));
     }
@@ -907,6 +904,33 @@ mod tests {
                 field(20)
             );
         }
+    }
+
+    /// 前置きは本文の前の 1 行になる: 本文の 1 行目の見出しは見出しのままで、診断の行番号もずれない
+    #[test]
+    fn prelude_keeps_the_first_line_and_the_line_numbers() {
+        // フックはプロセスに 1 つ: ほかのテストの本文には何も足さない
+        const MARK: &str = "prelude-test-mark";
+        set_prelude_hook(|source| {
+            if source.contains(MARK) {
+                "#let prelude-test = 1;".to_string()
+            } else {
+                String::new()
+            }
+        });
+        // 見出しが 1 つあること (と、前置きが効いていること) を文書の中で確かめる
+        let body = format!(
+            "= 見出し // {MARK}\n\n#context assert(query(heading).len() == 1)\n#assert(prelude-test == 1)\n"
+        );
+        let (doc, diagnostics) = compile_doc(&body, None);
+        assert!(doc.is_some(), "{diagnostics:?}");
+        // 5 行目の誤りは 5 行目として出る (前置きの行は数えない)
+        let (doc, diagnostics) = compile_doc(&format!("{body}#unknown-function()\n"), None);
+        assert!(doc.is_none());
+        assert!(
+            diagnostics.iter().any(|d| d.starts_with("error: 5:2: ")),
+            "{diagnostics:?}"
+        );
     }
 
     /// 試験用のフォルダ (終わったら消す)

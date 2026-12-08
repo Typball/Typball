@@ -5,6 +5,41 @@
 #include <wx/dcscreen.h>
 #include <wx/dcbuffer.h>
 
+#include <algorithm> // Typball patch: WxdStepBackLineEnd
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+
+// Typball patch: wxDC::DrawLine() and DrawLines() are documented not to draw the pixel of the
+// end point, which is what GDI (wxMSW) does and what Typball's drawing code is written for: a
+// 7 pixel line is drawn from x to x + 7. The DCs of wxOSX and wxGTK3 are wxGraphicsContext
+// based (Core Graphics, Cairo) and stroke the line up to and including the end point, so
+// everything drawn to be symmetric (the cross of a close button, a plus sign, the shaft of an
+// arrow) came out one pixel longer on its end side. On these ports, step the end point back to
+// the last pixel that GDI would draw. Returns false if nothing is to be drawn (a line from a
+// point to itself has no pixel but its end point).
+//
+// Only for pens of width 1: GDI draws wider pens as an outline around the whole line, round
+// caps and end point included, and that is the same shape Core Graphics and Cairo fill.
+#if defined(__WXOSX__) || defined(__WXGTK3__)
+#define WXD_DC_LINES_INCLUDE_END 1
+static bool
+WxdStepBackLineEnd(wxDC* dc, int x1, int y1, int& x2, int& y2)
+{
+    const wxPen& pen = dc->GetPen();
+    if (pen.IsOk() && pen.GetWidth() > 1)
+        return true;
+    const int dx = x2 - x1;
+    const int dy = y2 - y1;
+    const int n = std::max(std::abs(dx), std::abs(dy));
+    if (n == 0)
+        return false;
+    x2 = x1 + (int)std::lround((double)dx * (n - 1) / n);
+    y2 = y1 + (int)std::lround((double)dy * (n - 1) / n);
+    return true;
+}
+#endif
+
 // Type aliases for easier reference
 using wxd_DC_t = struct wxd_DC_t;
 using wxd_WindowDC_t = struct wxd_WindowDC_t;
@@ -299,6 +334,18 @@ wxd_DC_DrawLines(wxd_DC_t* dc, int n, wxd_Point* points, int xoffset, int yoffse
     if (dc && points) {
         wxDC* wx_dc = reinterpret_cast<wxDC*>(dc);
         wxPoint* wx_points = reinterpret_cast<wxPoint*>(points);
+#ifdef WXD_DC_LINES_INCLUDE_END
+        // Typball patch: leave out the pixel of the last point (see WxdStepBackLineEnd).
+        // A last point that repeats the one before it adds nothing, so look past it.
+        while (n >= 2 && wx_points[n - 1] == wx_points[n - 2])
+            --n;
+        if (n >= 2) {
+            std::vector<wxPoint> pts(wx_points, wx_points + n);
+            WxdStepBackLineEnd(wx_dc, pts[n - 2].x, pts[n - 2].y, pts[n - 1].x, pts[n - 1].y);
+            wx_dc->DrawLines(n, pts.data(), xoffset, yoffset);
+            return;
+        }
+#endif
         wx_dc->DrawLines(n, wx_points, xoffset, yoffset);
     }
 }
@@ -484,6 +531,11 @@ wxd_DC_DrawLine(wxd_DC_t* dc, int x1, int y1, int x2, int y2)
 {
     if (dc) {
         wxDC* wx_dc = reinterpret_cast<wxDC*>(dc);
+#ifdef WXD_DC_LINES_INCLUDE_END
+        // Typball patch: leave out the pixel of the end point (see WxdStepBackLineEnd)
+        if (!WxdStepBackLineEnd(wx_dc, x1, y1, x2, y2))
+            return;
+#endif
         wx_dc->DrawLine(x1, y1, x2, y2);
     }
 }

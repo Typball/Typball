@@ -36,15 +36,22 @@ serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 # タグ (v1.2.3) と CARGO_PKG_VERSION の比較
 semver = "1"
-# 実行中の自分自身を新しい exe で置き換える (Windows はリネームの技が要る)
-self-replace = "1"
 # ダウンロードしたファイルを Release の SHA256SUMS.txt と照合する
 sha2 = "0.11"
-# 配布物 (zip) から exe を取り出す
-zip = { version = "9", default-features = false, features = ["deflate"] }
 # 文字コード (Shift_JIS / EUC-JP / UTF-16 など) の読み書きと判定 (Firefox と同じもの)
 encoding_rs = "0.8"
 chardetng = "0.1"
+
+# macOS は .app ごと入れ替える (update.rs。展開は /usr/bin/tar) ので、exe の自己置き換えは使わない
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# 実行中の自分自身を新しい exe で置き換える (Windows はリネームの技が要る)
+self-replace = "1"
+# 配布物 (zip) から exe を取り出す
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 設定 → 関連付け に出す書類のアイコンの見本 (.app の doc-*.icns の中身は PNG)。Typst の依存にも入っている
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 # WebView2 の自前ローダー (レジストリ・LoadLibrary・CoTaskMemAlloc・バージョン情報、MinGW のみ) と、

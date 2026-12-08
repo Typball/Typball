@@ -120,28 +120,18 @@ jobs:
           cp target/release/Typball README.md LICENSE THIRD-PARTY-NOTICES.txt stage/
           tar -C stage -czf "dist/typball-$VERSION-${{ matrix.name }}.tar.gz" .
 
+      # Info.plist は installer/macos/Info.plist のひな形から作る (build.sh と同じ)。書類の種類の宣言と
+      # そのアイコン (doc-*.icns) が無いと、設定 → 関連付け (assoc/macos.rs) が働かない
       - name: Package (macOS .app)
         if: runner.os == 'macOS'
+        env:
+          APP_VERSION: ${{ env.VERSION }}
         run: |
           mkdir -p dist "stage/Typball.app/Contents/MacOS" "stage/Typball.app/Contents/Resources"
           cp target/release/Typball "stage/Typball.app/Contents/MacOS/Typball"
-          cp crates/typball/assets/icons/Typball.icns "stage/Typball.app/Contents/Resources/Typball.icns"
-          cat > "stage/Typball.app/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>Typball</string>
-            <key>CFBundleDisplayName</key><string>Typball</string>
-            <key>CFBundleIdentifier</key><string>io.github.typball.typball</string>
-            <key>CFBundleVersion</key><string>$VERSION</string>
-            <key>CFBundleShortVersionString</key><string>$VERSION</string>
-            <key>CFBundleExecutable</key><string>Typball</string>
-            <key>CFBundleIconFile</key><string>Typball</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict></plist>
-          PLIST
+          cp crates/typball/assets/icons/*.icns "stage/Typball.app/Contents/Resources/"
+          sed "s/__VERSION__/${APP_VERSION}/g" installer/macos/Info.plist > "stage/Typball.app/Contents/Info.plist"
+          plutil -lint "stage/Typball.app/Contents/Info.plist"
           cp README.md LICENSE THIRD-PARTY-NOTICES.txt stage/
           tar -C stage -czf "dist/typball-$VERSION-${{ matrix.name }}.tar.gz" .
 
