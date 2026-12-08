@@ -13,6 +13,7 @@
 //!   行き先は [`TabBar::on_drag_target`] で呼び出し側に問い合わせる
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use wxdragon::prelude::*;
@@ -20,7 +21,7 @@ use wxdragon::prelude::*;
 use crate::editor::rgb;
 use crate::filetype::FileType;
 use crate::gutter::drawing_panel;
-use wxdragon::dc::{Point as DcPoint, PolygonFillMode};
+use wxdragon::dc::{MemoryDC, Point as DcPoint, PolygonFillMode};
 
 use crate::theme::{self, contains, draw_cross, ellipsize, fill_round_rect, mouse_pos, Badge, Dip};
 
@@ -881,9 +882,11 @@ fn badge(dc: &dyn DeviceContext, x: i32, y: i32, size: i32, colour: u32, letter:
     // 行の高さが台座を明らかに超えるあいだポイント数を下げる (行の高さには上下の余白が
     // 含まれるので、台座の 1.25 倍までは字が収まる)
     let mut extent = (0, 0);
+    let mut font = None;
     for delta in [0, -1, -2, -3, -4, -5] {
-        if let Some(font) = theme::ui_font(true, false, delta) {
-            dc.set_font(&font);
+        font = theme::ui_font(true, false, delta);
+        if let Some(font) = &font {
+            dc.set_font(font);
         }
         extent = dc.get_text_extent(letter);
         if extent.1 * 4 <= size * 5 {
@@ -891,5 +894,120 @@ fn badge(dc: &dyn DeviceContext, x: i32, y: i32, size: i32, colour: u32, letter:
         }
     }
     let (tw, th) = extent;
-    dc.draw_text(letter, x + (size - tw) / 2, y + (size - th) / 2);
+    // 横は字の形で中央に合わせる。文字の幅 (送り幅) で合わせると、幅が整数に丸められるのと、字の左右の
+    // 余白が同じとは限らないのとで、字によっては 1px 片側へ寄る (macOS の "M" は左へ寄っていた)
+    let left = match font
+        .as_ref()
+        .and_then(|font| ink_span(letter, font, extent))
+    {
+        Some((start, end)) => {
+            let (start, end) = (start * tw as f64, end * tw as f64);
+            ((size as f64 - (end - start)) / 2.0 - start).round() as i32
+        }
+        None => (size - tw) / 2,
+    };
+    dc.draw_text(letter, x + left, y + (size - th) / 2);
+}
+
+thread_local! {
+    /// [`ink_span`] の結果 (字とフォントのポイント数ごと)
+    static INK_SPANS: RefCell<HashMap<(String, i32), Option<(f64, f64)>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 字 `letter` を `font` で描いたときに、実際に塗られる範囲の左端と右端。描き始めの位置からの距離を、
+/// 文字の幅 (送り幅) に対する割合で返す (測る DC と描く DC とで文字の大きさが違っても使えるように)。
+/// 見えないビットマップに描いて画素を調べるので、字とポイント数ごとに 1 回だけ測って覚えておく。
+/// `extent` は描く先の DC での文字の幅と高さ (ビットマップの大きさを決めるのに使う)
+fn ink_span(letter: &str, font: &Font, extent: (i32, i32)) -> Option<(f64, f64)> {
+    let key = (letter.to_string(), font.get_point_size());
+    if let Some(known) = INK_SPANS.with(|spans| spans.borrow().get(&key).copied()) {
+        return known;
+    }
+    let span = measure_ink(letter, font, extent);
+    INK_SPANS.with(|spans| spans.borrow_mut().insert(key, span));
+    span
+}
+
+fn measure_ink(letter: &str, font: &Font, (tw, th): (i32, i32)) -> Option<(f64, f64)> {
+    if tw <= 0 || th <= 0 {
+        return None;
+    }
+    // 測る DC の文字が描く先の 2 倍でも収まる大きさにし、左にも余白を取る (字が描き始めより左へ出てもよいように)
+    let pad = tw + 4;
+    let (width, height) = (pad + tw * 2 + 4, th * 2 + 4);
+    let mut bitmap = Bitmap::new(width, height)?;
+    let advance = {
+        let mut dc = MemoryDC::new();
+        dc.select_object(&mut bitmap);
+        dc.set_background(rgb(0x000000));
+        dc.clear();
+        dc.set_font(font);
+        dc.set_text_foreground(rgb(0xffffff));
+        dc.draw_text(letter, pad, 0);
+        dc.get_text_extent(letter).0
+    };
+    let data = bitmap.get_rgba_data()?;
+    // ビットマップの画素数は、論理的な大きさの整数倍のことがある
+    let scale = ((data.len() / 4) as f64 / (width * height) as f64)
+        .sqrt()
+        .round() as usize;
+    let (columns, rows) = (width as usize * scale, height as usize * scale);
+    if advance <= 0 || scale == 0 || columns * rows * 4 != data.len() {
+        return None;
+    }
+    let (first, last) = ink_columns(&data, columns)?;
+    let to_fraction = |px: f64| (px / scale as f64 - pad as f64) / advance as f64;
+    Some((to_fraction(first), to_fraction(last)))
+}
+
+/// 黒地に白で描いた RGBA の画像 (幅 `columns` 画素) で、白が載っている範囲の左端と右端 (画素、小数)。
+/// 端の列は、載っている濃さのぶんだけ内側から数える (輪郭のぼかしは、その列の一部だけが塗られた印)
+fn ink_columns(data: &[u8], columns: usize) -> Option<(f64, f64)> {
+    // これより薄い列は塗られていないとみなす
+    const FAINT: f64 = 0.05;
+    let mut coverage = vec![0u8; columns];
+    for row in data.chunks_exact(columns * 4) {
+        for (most, px) in coverage.iter_mut().zip(row.chunks_exact(4)) {
+            *most = (*most).max(px[0]).max(px[1]).max(px[2]);
+        }
+    }
+    let coverage: Vec<f64> = coverage.iter().map(|c| *c as f64 / 255.0).collect();
+    let first = coverage.iter().position(|c| *c > FAINT)?;
+    let last = coverage.iter().rposition(|c| *c > FAINT)?;
+    Some((
+        first as f64 + 1.0 - coverage[first],
+        last as f64 + coverage[last],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 黒地の画像 (幅 `columns`・高さ 2) に、列ごとの濃さ `shades` で白を載せる
+    fn image(columns: usize, shades: &[(usize, u8)]) -> Vec<u8> {
+        let mut data = vec![0u8; columns * 2 * 4];
+        for &(column, shade) in shades {
+            // 2 行目だけに載せる (列の濃さは、どの行でもいちばん濃いところで見る)
+            let at = (columns + column) * 4;
+            data[at..at + 3].fill(shade);
+        }
+        data
+    }
+
+    #[test]
+    fn ink_columns_count_partly_covered_edges() {
+        // 3〜6 列目がべた塗り: 左端 3.0、右端 7.0
+        let solid = image(10, &[(3, 255), (4, 255), (5, 255), (6, 255)]);
+        assert_eq!(ink_columns(&solid, 10), Some((3.0, 7.0)));
+        // 端の列が半分だけ塗られていれば、そのぶん内側から数える
+        let soft = image(10, &[(2, 51), (3, 255), (4, 255), (5, 102)]);
+        let (first, last) = ink_columns(&soft, 10).unwrap();
+        assert!((first - 2.8).abs() < 1e-9 && (last - 5.4).abs() < 1e-9);
+        // ごく薄い列は数えない。何も描かれていなければ None
+        let faint = image(10, &[(1, 5), (4, 255)]);
+        assert_eq!(ink_columns(&faint, 10), Some((4.0, 5.0)));
+        assert_eq!(ink_columns(&image(10, &[]), 10), None);
+    }
 }

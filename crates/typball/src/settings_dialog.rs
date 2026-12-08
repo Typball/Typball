@@ -5,10 +5,15 @@
 //! の 2 つを書けば項目を増やせる。読み戻しは `Readers` にクロージャとして登録する。
 //! ページの中身は最初に表示されるときに作る ([`PAGES`])。ネイティブのコンボボックスなどは
 //! 1 つ作るのに数十 ms かかるので、全ページぶんを先に作るとダイアログが開くまで待たされる。
+//!
+//! ダイアログの大きさはページを切り替えても変えない。最初の大きさ ([`DIALOG_SIZE`]) は全ページが収まるように
+//! 決めてあり、それでも収まらないページ (訳文の長い言語、文字の大きい環境、ダイアログを小さくしたとき) は
+//! ページの中でスクロールする (各ページはスクロールする枠 `ScrolledWindow` の中に作る)。
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use wxdragon::ffi;
 use wxdragon::id::{ID_CANCEL, ID_HIGHEST, ID_OK};
 use wxdragon::prelude::*;
 
@@ -47,6 +52,17 @@ const PAGES: [(&str, PageBuilder, bool); 12] = [
 
 const LABEL_FLAGS: SizerFlag = SizerFlag::AlignCenterVertical;
 const GAP: i32 = 8;
+/// ダイアログの最初の大きさ (DIP)。どのページもスクロールせずに収まる大きさにする。
+/// macOS と GTK は部品と文字が Windows より大きい。macOS の日本語で測ると、ページの置き場に幅 678
+/// (Markdown のページ)・高さ 436 (関連付けのページ) が要り、ダイアログでは 875 x 556 に当たる
+const DIALOG_SIZE: (i32, i32) = if cfg!(windows) {
+    (760, 520)
+} else {
+    (900, 600)
+};
+const DIALOG_MIN_SIZE: (i32, i32) = (640, 480);
+/// ページの中をスクロールするときの 1 段 (DIP)
+const PAGE_SCROLL_STEP: i32 = 12;
 
 /// 「更新を今すぐ確認」で閉じたときの戻り値 (OK と同じく設定を読み戻す)
 const ID_CHECK_UPDATE: i32 = ID_HIGHEST + 400;
@@ -90,36 +106,41 @@ pub fn show(parent: &Frame, current: &Settings) -> Option<Outcome> {
     LIVE_READERS.with(|live| *live.borrow_mut() = Some(readers.clone()));
 
     // ページは空のパネルだけ先に登録し、中身は最初に表示されるときに作る。
-    // 一度も表示されなかったページの設定はそのまま残る (読み戻し処理が無い)
-    let pages: Vec<Panel> = PAGES
+    // 一度も表示されなかったページの設定はそのまま残る (読み戻し処理が無い)。
+    // ツリーブックに入れるのはスクロールする枠で、中身のパネルはその中に置く。パネルは枠いっぱいに広がり、
+    // 中身が枠に収まらないときだけ中身の大きさになってスクロールバーが出る
+    let pages: Vec<(ScrolledWindow, Panel)> = PAGES
         .iter()
         .map(|(title_key, _, sub)| {
-            let panel = Panel::builder(&book).build();
+            let scroll = ScrolledWindow::builder(&book).build();
+            scroll.set_scroll_rate(px(PAGE_SCROLL_STEP), px(PAGE_SCROLL_STEP));
+            let panel = Panel::builder(&scroll).build();
+            let sizer = BoxSizer::builder(Orientation::Vertical).build();
+            sizer.add(&panel, 1, SizerFlag::Expand, 0);
+            scroll.set_sizer(sizer, true);
             if *sub {
-                book.add_sub_page(&panel, &tr(title_key), false, -1);
+                book.add_sub_page(&scroll, &tr(title_key), false, -1);
             } else {
-                book.add_page(&panel, &tr(title_key), false, -1);
+                book.add_page(&scroll, &tr(title_key), false, -1);
             }
-            panel
+            (scroll, panel)
         })
         .collect();
-    // `shown` は今見えているページ (切り替え前なら、切り替え元)。ページの置き場の大きさをそこから読み、
-    // 作ったページの中身が収まらなければダイアログを広げる (grow_to_fit)。ダイアログを並べる前は None
     let build_page = {
         let dialog = dialog.clone();
         let current = current.clone();
         let readers = readers.clone();
         let built = RefCell::new(vec![false; PAGES.len()]);
-        Rc::new(move |index: usize, shown: Option<usize>| {
-            let Some((panel, (_, build, _))) = pages.get(index).zip(PAGES.get(index)) else {
+        Rc::new(move |index: usize| {
+            let Some(((scroll, panel), (_, build, _))) = pages.get(index).zip(PAGES.get(index))
+            else {
                 return;
             };
             if !std::mem::replace(&mut built.borrow_mut()[index], true) {
+                // 中身を作る前に、パネルを枠の大きさにしておく (幅に合わせて文字を省略するページがある)
+                scroll.layout();
                 build(panel, &current, &mut readers.borrow_mut(), &dialog);
-                panel.layout();
-            }
-            if let Some(shown) = shown.and_then(|i| pages.get(i)) {
-                grow_to_fit(&dialog, panel, shown.get_size());
+                refit_page(panel);
             }
         })
     };
@@ -134,7 +155,6 @@ pub fn show(parent: &Frame, current: &Settings) -> Option<Outcome> {
             book.set_selection(index);
         }
     }
-    build_page(0, None);
     book.set_selection(0);
     // 切り替え「前」(PageChanging) に作る。切り替え後だとページが見えている状態で部品が
     // 左上 (0, 0) に作られ、並べ終わるまでの一瞬それが見える
@@ -142,8 +162,7 @@ pub fn show(parent: &Frame, current: &Settings) -> Option<Outcome> {
         let build_page = build_page.clone();
         move |event| {
             if let Some(i) = event.get_selection() {
-                let shown = event.get_old_selection().filter(|&old| old >= 0);
-                build_page(i.max(0) as usize, shown.map(|old| old as usize));
+                build_page(i.max(0) as usize);
             }
         }
     });
@@ -189,13 +208,22 @@ pub fn show(parent: &Frame, current: &Settings) -> Option<Outcome> {
     dialog.set_sizer(root, true);
     // 長いパス (ポータブル運用など) はダイアログ幅で折り返す
     location.wrap(px(640));
-    dialog.set_min_size(dialog.from_dip(Size::new(640, 480)));
-    dialog.set_size(dialog.from_dip(Size::new(760, 520)));
+    dialog.set_min_size(dialog.from_dip(Size::new(DIALOG_MIN_SIZE.0, DIALOG_MIN_SIZE.1)));
+    // 大きさは開いている間、自分からは変えない (ページごとに変わると落ち着かない)。画面より大きくはしない
+    let mut size = dialog.from_dip(Size::new(DIALOG_SIZE.0, DIALOG_SIZE.1));
+    let area = Display::from_window(parent)
+        .or_else(|| Display::new(0))
+        .map(|d| d.client_area());
+    if let Some(area) = area {
+        size.width = size.width.min(area.width);
+        size.height = size.height.min(area.height);
+    }
+    dialog.set_size(size);
     // 見せる前に並べておく。wxMSW の wxDialog::Show は ::ShowWindow() の後に自分で WM_SIZE を
     // 送ってサイザーを動かすので、ここで並べておかないと部品が左上に固まった状態が先に見える
     dialog.layout();
-    // 最初のページが収まらなければ広げてから、中央に置く
-    build_page(0, Some(0));
+    // 最初のページは、ページの置き場の大きさが決まってから作る
+    build_page(0);
     dialog.centre();
 
     let result = dialog.show_modal();
@@ -216,37 +244,15 @@ pub fn show(parent: &Frame, current: &Settings) -> Option<Outcome> {
     out
 }
 
-/// ページの中身 (サイザーの求める最小の大きさ) が、ページの置き場 `room` に収まらなければ、足りないぶんだけ
-/// ダイアログを広げる。既定の大きさは Windows の部品に合わせてあり、部品と文字が大きい OS (macOS など) や
-/// 訳文の長い言語では、行の多いページ (エディタ) や選択肢の長いページが右と下にはみ出す。
-/// 広げるのは画面の作業領域まで。はみ出した位置は画面の中に戻す
-fn grow_to_fit(dialog: &Dialog, page: &Panel, room: Size) {
-    let need = page.get_best_size();
-    let extra = Size::new(
-        (need.width - room.width).max(0),
-        (need.height - room.height).max(0),
-    );
-    if extra.width == 0 && extra.height == 0 {
-        return;
+/// ページの中身を並べ直し、スクロールする範囲を今の中身の大きさに合わせる (中身を作った後・変えた後に呼ぶ)。
+/// wx がスクロールの範囲を決め直すのは枠の大きさが変わったときだけなので、ここで決め直す
+fn refit_page(panel: &Panel) {
+    if let Some(scroll) = panel.get_parent() {
+        // SAFETY: 生きているウィンドウ (ページの枠) のポインタを渡す
+        unsafe { ffi::wxd_Window_FitInside(scroll.handle_ptr()) };
+        scroll.layout();
     }
-    let now = dialog.get_size();
-    let mut size = Size::new(now.width + extra.width, now.height + extra.height);
-    let mut pos = dialog.get_position();
-    let area = Display::from_window(dialog)
-        .or_else(|| Display::new(0))
-        .map(|d| d.client_area());
-    if let Some(area) = area {
-        size.width = size.width.min(area.width);
-        size.height = size.height.min(area.height);
-        pos.x = pos.x.min(area.x + area.width - size.width).max(area.x);
-        pos.y = pos.y.min(area.y + area.height - size.height).max(area.y);
-    }
-    if size == now {
-        return;
-    }
-    dialog.set_size(size);
-    dialog.move_window(pos.x, pos.y);
-    dialog.layout();
+    panel.layout();
 }
 
 /// 設定ファイルのあるフォルダをファイルマネージャで開く (ファイルがあれば選んだ状態で)。
@@ -1512,7 +1518,7 @@ fn page_filetype(
                 override_text.set_label(&override_summary(&new));
                 override_text.set_tooltip(&override_summary(&new));
                 *overrides.borrow_mut() = new;
-                panel.layout();
+                refit_page(&panel);
             }
         }
     });
@@ -2412,7 +2418,7 @@ fn page_assoc(panel: &Panel, _current: &Settings, _readers: &mut Readers, dialog
     list_panel.layout();
     set_path_label(&target_label, &target, str::to_string);
     refresh_all();
-    // 一覧の高さぶんはページに確保する (足りなければ、ダイアログのほうが広がる: show の grow_to_fit)。
+    // 一覧の高さぶんはページに確保する (ページに収まらなければ、ページごとスクロールする)。
     // スクロールする窓は中身の高さを求めてこないので、そのままだと最後の行が切れて見える。
     // 形式が増えて高くなりすぎたら、ここで頭打ちにしてスクロールさせる
     let list_height = list_panel

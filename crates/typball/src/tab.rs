@@ -120,6 +120,13 @@ struct EolShown {
     dark: bool,
 }
 
+impl EolShown {
+    /// 2 種類以上の改行コードが混ざっているか
+    fn mixed(&self) -> bool {
+        self.used.iter().filter(|used| **used).count() > 1
+    }
+}
+
 /// 混在の警告の文字色 (ステータスバーの背景の上で読める濃さ)
 const EOL_WARNING_LIGHT: (u8, u8, u8) = (0xb4, 0x53, 0x09);
 const EOL_WARNING_DARK: (u8, u8, u8) = (0xfb, 0xbf, 0x24);
@@ -141,7 +148,42 @@ impl EolField {
                 event.skip(true);
             }
         });
+        // macOS のステータスバーは、ウィンドウが手前かどうかで文字の色を変えて描き直す。
+        // 重ねた文字もそのたびに同じ色にする
+        #[cfg(target_os = "macos")]
+        status.on_paint({
+            let field = field.clone();
+            move |event| {
+                field.follow_text_colour();
+                event.skip(true);
+            }
+        });
         field
+    }
+
+    /// ステータスバーが今、ほかの欄の文字を描いている色。
+    /// macOS では前景色ではなく専用の灰色で、ウィンドウが手前かどうかでも変わる
+    fn text_colour(&self) -> Colour {
+        // SAFETY: 生きているステータスバーのポインタを渡す
+        let c =
+            unsafe { wxdragon::ffi::wxd_StatusBar_GetTextColour(self.status.handle_ptr().cast()) };
+        Colour::new(c.r, c.g, c.b, c.a)
+    }
+
+    /// 重ねた文字の色を、ステータスバーが今描いている色に合わせ直す (混在の警告の色はそのまま)
+    #[cfg(target_os = "macos")]
+    fn follow_text_colour(&self) {
+        let Some(shown) = self.shown.get() else {
+            return;
+        };
+        if shown.mixed() {
+            return;
+        }
+        let colour = self.text_colour();
+        if self.label.get_foreground_color() != colour {
+            self.label.set_foreground_color(colour);
+            self.label.refresh(true, None);
+        }
     }
 
     /// 欄に文書の改行コードを出す。`eol` はこれから入力する改行、`counts` は文書の中の改行の数
@@ -197,7 +239,7 @@ impl EolField {
             };
             Colour::new(r, g, b, 255)
         } else {
-            self.status.get_foreground_color()
+            self.text_colour()
         };
         self.label.set_foreground_color(colour);
         self.label.set_label(&text);
@@ -278,10 +320,16 @@ impl EolField {
         let best = self.label.get_best_size();
         // ステータスバー自身が描く欄の文字は、欄の左端から 3px ほどのところに出る。それに合わせる
         let pad = self.status.from_dip_int(3);
-        // 隣の欄 (ステータスバー自身が描く文字) と高さがそろうように、中央より少し下に置く
+        // 隣の欄 (ステータスバー自身が描く文字) と高さがそろうように置く。
+        // Windows のステータスバーは文字を中央より少し下に描くが、macOS はちょうど中央に描く
+        let drop = if cfg!(target_os = "macos") {
+            0
+        } else {
+            self.status.from_dip_int(1)
+        };
         self.label.set_size_with_pos(
             rect.x + pad,
-            rect.y + (rect.height - best.height + 1) / 2 + self.status.from_dip_int(1),
+            rect.y + (rect.height - best.height + 1) / 2 + drop,
             best.width.min((rect.width - pad).max(0)),
             best.height,
         );
