@@ -23,8 +23,8 @@ use crate::filetype::FileType;
 use crate::i18n::{self, tr, tr_args};
 use crate::settings::{
     self, range, AutoIndent, Backspace, BottomWidth, Channel, ExternalChange, InstanceMode,
-    LastTab, LineNumbers, MarkdownMode, OpenMode, Panes, PanesOverride, RulerTabs, SaveMethod,
-    SavedChanges, SessionRestore, Settings, Theme, Wrap,
+    LastTab, LineNumbers, MarkdownMode, OpenMode, OutlineStyle, Panes, PanesOverride, RulerTabs,
+    SaveMethod, SavedChanges, SessionRestore, Settings, Theme, Wrap,
 };
 
 /// OK が押されたときに呼ばれる読み戻し処理の集まり
@@ -654,6 +654,55 @@ fn page_display(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
         SizerFlag::AlignLeft,
     );
 
+    // アウトライン・コンソールの文字の大きさ。設定が 0 (UI フォントのまま) なら UI フォントの大きさを見せ、
+    // UI フォントと同じ大きさを選んだら 0 に戻す (OS の文字の大きさが変わったら付いていく)
+    let ui_pt = crate::theme::ui_font_size();
+    let pane_font_spin = |value: i32| {
+        spin(
+            panel,
+            range::PANE_FONT_SIZE,
+            if value > 0 { value } else { ui_pt },
+        )
+    };
+    // アウトラインの階層の見せ方 (字下げ / 罫線の木)
+    let outline_style = enum_choice(
+        panel,
+        &OutlineStyle::ALL,
+        outline_style_key,
+        current.panes.outline_style,
+    );
+    add_row(
+        panel,
+        &grid,
+        "settings.display.outline_style",
+        &outline_style,
+        SizerFlag::AlignLeft,
+    );
+    let outline_font_size = pane_font_spin(current.panes.outline_font_size);
+    add_row(
+        panel,
+        &grid,
+        "settings.display.outline_font_size",
+        &outline_font_size,
+        SizerFlag::AlignLeft,
+    );
+    let console_font_size = pane_font_spin(current.panes.console_font_size);
+    add_row(
+        panel,
+        &grid,
+        "settings.display.console_font_size",
+        &console_font_size,
+        SizerFlag::AlignLeft,
+    );
+    let pane_font_value = move |ctrl: &SpinCtrl| {
+        let pt = spin_value(ctrl, range::PANE_FONT_SIZE);
+        if pt == ui_pt {
+            0
+        } else {
+            pt
+        }
+    };
+
     // ツールバー (形式によらず全ウィンドウで共通)
     let show_toolbar = CheckBox::builder(panel)
         .with_label(&tr("settings.display.show_toolbar"))
@@ -674,8 +723,20 @@ fn page_display(panel: &Panel, current: &Settings, readers: &mut Readers, _dialo
         if let Some(value) = chosen(&bottom_width, &BottomWidth::ALL) {
             s.panes.bottom_width = value;
         }
+        if let Some(value) = chosen(&outline_style, &OutlineStyle::ALL) {
+            s.panes.outline_style = value;
+        }
+        s.panes.outline_font_size = pane_font_value(&outline_font_size);
+        s.panes.console_font_size = pane_font_value(&console_font_size);
         s.general.show_toolbar = show_toolbar.is_checked();
     }));
+}
+
+fn outline_style_key(value: OutlineStyle) -> &'static str {
+    match value {
+        OutlineStyle::Indent => "settings.display.outline_style_indent",
+        OutlineStyle::Tree => "settings.display.outline_style_tree",
+    }
 }
 
 fn bottom_width_key(value: BottomWidth) -> &'static str {

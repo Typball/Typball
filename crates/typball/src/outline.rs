@@ -27,6 +27,50 @@ impl OutlineItem {
     }
 }
 
+/// リストに出す行の一覧。`tree` なら罫線 (├ │ └) で親子を表し、そうでなければ字下げで表す
+pub fn labels(items: &[OutlineItem], tree: bool) -> Vec<String> {
+    if !tree {
+        return items.iter().map(OutlineItem::label).collect();
+    }
+    // 見出しの深さ (0 = 最上位)。`#` の次に `###` のように段が飛んでも、1 段深いだけにする
+    let mut stack: Vec<usize> = Vec::new();
+    let depths: Vec<usize> = items
+        .iter()
+        .map(|it| {
+            while stack.last().is_some_and(|top| *top >= it.level) {
+                stack.pop();
+            }
+            stack.push(it.level);
+            stack.len() - 1
+        })
+        .collect();
+    // 後ろから数えて、各深さに「この後にまだ兄弟がいるか」を持つ。`open[d]` は、今の位置より後ろに
+    // 深さ d の見出しが、それより浅い見出しを挟まずに続くか
+    let mut open: Vec<bool> = Vec::new();
+    let mut out = vec![String::new(); items.len()];
+    for (i, &depth) in depths.iter().enumerate().rev() {
+        open.resize(depth + 1, false);
+        let mut label = String::new();
+        for d in 1..depth {
+            label.push_str(if open[d] { TREE_PIPE } else { TREE_BLANK });
+        }
+        if depth > 0 {
+            label.push_str(if open[depth] { TREE_TEE } else { TREE_LAST });
+        }
+        label.push_str(&items[i].text);
+        out[i] = label;
+        open[depth] = true;
+    }
+    out
+}
+
+/// 罫線の部品。どれも同じ幅になるように、罫線 (日本語のフォントでは全角) の後ろに半角の空白を置き、
+/// 罫線の無い段は全角の空白 + 半角の空白にする
+const TREE_PIPE: &str = "│ ";
+const TREE_TEE: &str = "├ ";
+const TREE_LAST: &str = "└ ";
+const TREE_BLANK: &str = "\u{3000} ";
+
 /// 一覧の書き換え方: 位置 `start` から古い見出し `old_len` 個を、新しい見出し `new_len` 個に替える
 #[derive(Debug, PartialEq, Eq)]
 pub struct Patch {
@@ -38,10 +82,10 @@ pub struct Patch {
 /// これより多くの見出しが変わるときは、一覧を入れ直す
 const PATCH_MAX: usize = 64;
 
-/// 見出しの一覧 `old` を `new` にする書き換え (表示が同じ見出しは、前後から数えて除く)。
-/// 変わる数が多すぎるときは None (入れ直した方が速い)。行番号だけの違いは表示に出ないので数えない
-pub fn patch(old: &[OutlineItem], new: &[OutlineItem]) -> Option<Patch> {
-    let same = |(a, b): &(&OutlineItem, &OutlineItem)| a.level == b.level && a.text == b.text;
+/// リストの行 ([`labels`]) の一覧 `old` を `new` にする書き換え (同じ行は、前後から数えて除く)。
+/// 変わる数が多すぎるときは None (入れ直した方が速い)。行番号だけの違いは行に出ないので数えない
+pub fn patch(old: &[String], new: &[String]) -> Option<Patch> {
+    let same = |(a, b): &(&String, &String)| a == b;
     let prefix = old.iter().zip(new).take_while(same).count();
     let rest = old.len().min(new.len()) - prefix;
     let suffix = old
@@ -286,11 +330,52 @@ mod tests {
     }
 
     #[test]
-    fn list_patches_keep_the_unchanged_headings() {
-        let item = |level: usize, text: &str, line: usize| OutlineItem {
+    fn tree_labels_draw_branches() {
+        let item = |level: usize, text: &str| OutlineItem {
             level,
             text: text.into(),
-            line,
+            line: 0,
+        };
+        let items = [
+            item(1, "A"),
+            item(2, "B"),
+            item(3, "C"),
+            item(3, "D"),
+            item(2, "E"),
+            // 段が飛んでも 1 段深いだけ
+            item(4, "F"),
+            item(1, "G"),
+            item(2, "H"),
+        ];
+        assert_eq!(
+            labels(&items, true),
+            [
+                "A",
+                "├ B",
+                "│ ├ C",
+                "│ └ D",
+                "└ E",
+                "\u{3000} └ F",
+                "G",
+                "└ H",
+            ]
+        );
+        // 字下げの表示は今までどおり
+        assert_eq!(labels(&items, false)[2], "        C");
+        // 最上位より深い見出しから始まっても崩れない
+        let items = [item(2, "X"), item(3, "Y"), item(2, "Z")];
+        assert_eq!(labels(&items, true), ["X", "└ Y", "Z"]);
+    }
+
+    #[test]
+    fn list_patches_keep_the_unchanged_headings() {
+        let item = |level: usize, text: &str, _line: usize| {
+            OutlineItem {
+                level,
+                text: text.into(),
+                line: 0,
+            }
+            .label()
         };
         let old = [item(1, "A", 0), item(2, "B", 3), item(1, "C", 9)];
         // 行がずれただけ: 何も書き換えない
@@ -336,7 +421,7 @@ mod tests {
         let p = patch(&twice, &once).unwrap();
         assert_eq!((p.start, p.old_len, p.new_len), (1, 1, 0));
         // 多すぎるときは入れ直す
-        let many: Vec<OutlineItem> = (0..200).map(|i| item(1, &i.to_string(), i)).collect();
+        let many: Vec<String> = (0..200).map(|i| item(1, &i.to_string(), i)).collect();
         assert_eq!(patch(&old, &many), None);
         assert!(patch(&[], &old).is_some());
     }

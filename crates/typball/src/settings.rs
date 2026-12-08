@@ -35,6 +35,8 @@ pub mod range {
 
     /// フォントのサイズ (pt)
     pub const FONT_SIZE: Range = (6, 72);
+    /// ペイン (アウトライン・コンソール) の文字の大きさ (pt)。上限は UI フォント (theme::ui_font) と同じ
+    pub const PANE_FONT_SIZE: Range = (6, 24);
     /// タブ幅 (半角の文字数)
     pub const TAB_WIDTH: Range = (1, 16);
     /// 行間 (px)
@@ -398,6 +400,24 @@ impl BottomWidth {
     pub const ALL: [BottomWidth; 2] = [Self::Editor, Self::Window];
 }
 
+/// アウトラインの見出しの階層の見せ方
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutlineStyle {
+    /// 空白で字下げする
+    Indent,
+    /// 罫線 (├ │ └) でつないで木の形にする
+    #[default]
+    Tree,
+}
+
+impl OutlineStyle {
+    pub const ALL: [OutlineStyle; 2] = [Self::Indent, Self::Tree];
+}
+
+/// アウトライン・コンソールの文字の大きさの既定 (pt)。UI フォント (9pt) より少し大きくして読みやすくする
+pub const DEFAULT_PANE_FONT_SIZE: i32 = 11;
+
 /// ペインの配置 (全ウィンドウ・全タブで共通。ペインのヘッダのメニューから変える)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -408,6 +428,13 @@ pub struct PaneLayout {
     pub console: PanePosition,
     /// 下の置き場をエディタの幅にするか、ウィンドウの幅いっぱいにするか
     pub bottom_width: BottomWidth,
+    /// アウトラインの見出しの階層の見せ方 (字下げか、罫線の木か)
+    pub outline_style: OutlineStyle,
+    /// アウトラインの文字の大きさ (pt)。0 なら UI フォント (OS の既定の GUI フォント) と同じ大きさ。
+    /// 既定は [`DEFAULT_PANE_FONT_SIZE`]
+    pub outline_font_size: i32,
+    /// コンソールの文字の大きさ (pt)。0 なら UI フォントと同じ大きさ
+    pub console_font_size: i32,
 }
 
 impl Default for PaneLayout {
@@ -417,6 +444,9 @@ impl Default for PaneLayout {
             preview: PanePosition::Right,
             console: PanePosition::Bottom,
             bottom_width: BottomWidth::Editor,
+            outline_style: OutlineStyle::Tree,
+            outline_font_size: DEFAULT_PANE_FONT_SIZE,
+            console_font_size: DEFAULT_PANE_FONT_SIZE,
         }
     }
 }

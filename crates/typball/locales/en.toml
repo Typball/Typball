@@ -323,6 +323,11 @@ preview_theme = "Preview theme:"
 bottom_width = "Bottom pane width:"
 bottom_width_editor = "Editor width (side panes extend to the bottom)"
 bottom_width_window = "Window width (spans under the side panes)"
+outline_style = "Outline style:"
+outline_style_indent = "Indented"
+outline_style_tree = "Tree (connected with lines)"
+outline_font_size = "Outline font size (pt):"
+console_font_size = "Console font size (pt):"
 show_toolbar = "Show the toolbar"
 
 [settings.editor]

@@ -324,6 +324,11 @@ preview_theme = "プレビューの配色:"
 bottom_width = "下のペインの幅:"
 bottom_width_editor = "エディタの幅 (左右のペインは下まで伸びる)"
 bottom_width_window = "ウィンドウの幅 (左右のペインの下にも広げる)"
+outline_style = "アウトラインの表示:"
+outline_style_indent = "字下げ"
+outline_style_tree = "ツリー (罫線でつなぐ)"
+outline_font_size = "アウトラインの文字サイズ (pt):"
+console_font_size = "コンソールの文字サイズ (pt):"
 show_toolbar = "ツールバーを表示する"
 
 [settings.editor]

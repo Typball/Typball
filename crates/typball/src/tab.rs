@@ -524,7 +524,9 @@ pub struct Tab {
     render_timer: Rc<Timer<Panel>>,
     tracker: Rc<RefCell<ChangeTracker>>,
     items: Rc<RefCell<Vec<OutlineItem>>>,
-    /// `items` を入れてあるアウトラインの一覧 (ハンドル。まだ入れていなければ 0)
+    /// アウトラインの一覧に入れてある行 (`items` を設定の見せ方で文字にしたもの)
+    outline_labels: Rc<RefCell<Vec<String>>>,
+    /// `outline_labels` を入れてあるアウトラインの一覧 (ハンドル。まだ入れていなければ 0)
     outline_list: Rc<Cell<usize>>,
     /// 前回のプレビューの組み直しにかかった時間 (ms)。重い文書では、組み直しを入力が止まるまで待つ
     render_ms: Rc<Cell<u32>>,
@@ -719,6 +721,7 @@ impl Tab {
             render_timer,
             tracker: Rc::new(RefCell::new(ChangeTracker::new(""))),
             items: Rc::new(RefCell::new(Vec::new())),
+            outline_labels: Rc::new(RefCell::new(Vec::new())),
             outline_list: Rc::new(Cell::new(0)),
             render_ms: Rc::new(Cell::new(0)),
             pending: Rc::new(Cell::new(PendingChanges::default())),
@@ -1087,6 +1090,7 @@ impl Tab {
         match which {
             Pane::Outline => {
                 let list = ListBox::builder(&bbox.body).build();
+                set_pane_font(&list, settings::get().panes.outline_font_size, OUTLINE_BOLD);
                 bbox.set_content(&list);
                 self.bind_outline_list(list);
                 PaneContent::Outline(list)
@@ -1103,10 +1107,8 @@ impl Tab {
                             | TextCtrlStyle::DontWrap,
                     )
                     .build();
-                // コンソールは UI フォント (設定のフォントはエディタの中身だけ)
-                if let Some(font) = crate::theme::ui_font(false, false, 0) {
-                    text.set_font(&font);
-                }
+                // コンソールは UI フォント (設定のフォントはエディタの中身だけ)。大きさは設定で変えられる
+                set_pane_font(&text, settings::get().panes.console_font_size, false);
                 text.set_value(&tr("console.hint"));
                 bbox.set_content(&text);
                 self.bind_console(text);
@@ -1239,6 +1241,32 @@ impl Tab {
             .map(|f| &f.content)
             .or(info.docked.as_ref().map(|d| &d.content))
             .cloned()
+    }
+
+    /// アウトライン・コンソールの文字の大きさを設定に合わせる (ドッキング側と浮動側の両方)
+    fn apply_pane_fonts(&self, before: &Settings, after: &Settings) {
+        let (outline, console) = (after.panes.outline_font_size, after.panes.console_font_size);
+        if before.panes.outline_font_size == outline && before.panes.console_font_size == console {
+            return;
+        }
+        let panes = self.panes.borrow();
+        for info in panes.iter() {
+            let contents = info
+                .docked
+                .iter()
+                .map(|d| &d.content)
+                .chain(info.floating.iter().map(|f| &f.content));
+            for content in contents {
+                match content {
+                    PaneContent::Outline(list) => {
+                        set_pane_font(list, outline, OUTLINE_BOLD);
+                        list.refresh(true, None);
+                    }
+                    PaneContent::Console(text) => set_pane_font(text, console, false),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// 今表示に使っているコンソール
@@ -1466,36 +1494,38 @@ impl Tab {
             return;
         };
         let items = outline::outline(text, self.filetype(), typst);
-        // 一覧は、変わった見出しだけ書き換える。入れ直すのは遅く (300 見出しで 140 ms)、本文を 1 文字
+        let tree = settings::get().panes.outline_style == settings::OutlineStyle::Tree;
+        let labels = outline::labels(&items, tree);
+        // 一覧は、変わった行だけ書き換える。入れ直すのは遅く (300 見出しで 140 ms)、本文を 1 文字
         // 打つたびに入れ直すと、見出しの多い文書では入力が引っかかる。本文の編集では見出しの文字は
         // 変わらない (行がずれるだけ) ので、ほとんどの場合は一覧に触らない
         let key = list.handle_ptr() as usize;
-        let old = self.items.replace(Vec::new());
+        let old = self.outline_labels.replace(Vec::new());
         // この一覧に `old` が入っているか (ペインを出し直すと、一覧は空で作り直される)
         let filled =
             self.outline_list.replace(key) == key && list.get_count() as usize == old.len();
-        let patch = filled.then(|| outline::patch(&old, &items)).flatten();
+        let patch = filled.then(|| outline::patch(&old, &labels)).flatten();
         match patch {
             Some(patch) => {
-                // 前後の同じ見出しはそのままにして、間だけ書き換える・消す・足す
+                // 前後の同じ行はそのままにして、間だけ書き換える・消す・足す
                 let common = patch.old_len.min(patch.new_len);
                 for i in 0..common {
-                    list.set_string((patch.start + i) as u32, &items[patch.start + i].label());
+                    list.set_string((patch.start + i) as u32, &labels[patch.start + i]);
                 }
                 for i in (common..patch.old_len).rev() {
                     list.delete((patch.start + i) as u32);
                 }
                 for i in common..patch.new_len {
-                    list.insert(&items[patch.start + i].label(), patch.start + i);
+                    list.insert(&labels[patch.start + i], patch.start + i);
                 }
             }
             None => {
-                let labels: Vec<String> = items.iter().map(|it| it.label()).collect();
                 let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
                 list.set_items(&refs);
             }
         }
         *self.items.borrow_mut() = items;
+        *self.outline_labels.borrow_mut() = labels;
         self.sync_outline_selection();
     }
 
@@ -2866,6 +2896,11 @@ impl Tab {
             .show(text_editor && settings.editor.line_numbers.right());
         self.apply_actionbar_setting(settings);
         self.apply_pane_defaults(before, settings);
+        self.apply_pane_fonts(before, settings);
+        // アウトラインの見せ方が変わった: 行を作り直す (変わった行だけ書き換わる)
+        if before.panes.outline_style != settings.panes.outline_style {
+            self.refresh_pane_content(Pane::Outline);
+        }
         if let Some(diagram) = self.diagram() {
             // 言語が変わったかもしれない (ページの文言を合わせる)
             diagram.apply_options();
@@ -2971,6 +3006,21 @@ pub fn is_large(len: usize, settings: &Settings) -> bool {
         .files
         .large_file_bytes()
         .is_some_and(|large| len as u64 > large)
+}
+
+/// アウトラインの文字を太字にするか
+const OUTLINE_BOLD: bool = true;
+
+/// アウトライン・コンソールの部品に UI フォントを当てる。`pt` は設定の文字の大きさ (0 なら UI フォントのまま)
+fn set_pane_font<W: WxWidget>(widget: &W, pt: i32, bold: bool) {
+    let pt = if pt > 0 {
+        settings::range::clamp(pt, settings::range::PANE_FONT_SIZE)
+    } else {
+        0
+    };
+    if let Some(font) = crate::theme::pane_font(pt, bold) {
+        widget.set_font(&font);
+    }
 }
 
 /// 診断行の `行:桁:` (先頭の "error: " などの後) を読む

@@ -276,11 +276,7 @@ pub fn ui_font(bold: bool, italic: bool, delta_pt: i32) -> Option<Font> {
         .map(|f| f.get_face_name())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| SYSTEM_FONT_FACE.to_string());
-    let base = system
-        .as_ref()
-        .map(|f| f.get_point_size())
-        .filter(|pt| *pt > 0)
-        .unwrap_or(9);
+    let base = system_font_size(system.as_ref());
     Font::builder()
         .with_face_name(&face)
         .with_point_size((base + delta_pt).clamp(5, 24))
@@ -295,6 +291,26 @@ pub fn ui_font(bold: bool, italic: bool, delta_pt: i32) -> Option<Font> {
             FontStyle::Normal
         })
         .build()
+}
+
+/// OS の既定の GUI フォントのポイント数 (取れなければ 9)
+fn system_font_size(system: Option<&Font>) -> i32 {
+    system
+        .map(|f| f.get_point_size())
+        .filter(|pt| *pt > 0)
+        .unwrap_or(9)
+}
+
+/// UI フォント ([`ui_font`]) の大きさ (pt)
+pub fn ui_font_size() -> i32 {
+    system_font_size(SystemSettings::get_font(SystemFont::DefaultGuiFont).as_ref())
+}
+
+/// ペインの中身 (アウトライン・コンソール) のフォント。UI フォントの大きさを `pt` にしたもの
+/// (設定の値。0 なら UI フォントのまま)
+pub fn pane_font(pt: i32, bold: bool) -> Option<Font> {
+    let delta = if pt > 0 { pt - ui_font_size() } else { 0 };
+    ui_font(bold, false, delta)
 }
 
 /// 塗りつぶしの角丸矩形 (枠線無し)
