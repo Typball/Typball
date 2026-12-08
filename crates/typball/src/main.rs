@@ -169,6 +169,8 @@ fn main() {
     // 古いプロセスが閉じるときに保存する設定 (ウィンドウの位置) を読むためにも、設定より先に待つ
     if let Some(pid) = args.wait_pid {
         update::wait_for_exit(pid);
+        // macOS: 入れ替えで退避してあった古い .app を消す
+        update::finish_update(pid);
     }
     let (loaded, load_error) = Settings::load();
 

@@ -2432,6 +2432,10 @@ pub fn close_all_for_restart() {
         let frame = w.borrow().frame;
         frame.close(true);
     }
+    // プレビューだけのウィンドウが残るとプロセスが終わらず、新しい Typball が待ち続ける
+    for frame in crate::viewer::frames() {
+        frame.close(true);
+    }
 }
 
 /// タブを新しいウィンドウへ移す (テキストと未保存状態ごと)。`position` は新しいウィンドウの位置。

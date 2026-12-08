@@ -13,6 +13,19 @@
 //! - インストーラー版 (隣に Inno Setup の `unins000.exe` がある): 新しい setup.exe を落とし、
 //!   自分が終了するのを待ってからサイレント実行して Typball を起動し直すバッチを cmd で走らせる
 //!
+//! 自分自身の入れ替え (macOS):
+//! - 配布物は `Typball.app` を含む tar.gz。動いている実行ファイルが `X.app/Contents/MacOS/` にあり、
+//!   その .app と置き場のフォルダに書き込めるときだけ自動で入れ替える (`cargo build` の実行ファイルを
+//!   直接動かしているとき、Gatekeeper が読み取り専用の仮の場所 (App Translocation) から動かしているとき、
+//!   書き込めないフォルダにあるときは、Releases ページを開くだけ)
+//! - .app の隣に作業フォルダ `.Typball-update-<PID>` を作ってそこへ展開し (同じボリュームなので rename で
+//!   入れ替えられる)、動いている .app を作業フォルダへ退避してから新しい .app を元の場所へ移す。
+//!   動いている .app は名前を変えても動き続ける。新しい .app は `open -n` で起動し、新しいプロセスが
+//!   古いプロセスの終了を待ってから作業フォルダ (退避した古い .app) を消す ([`finish_update`])
+//! - 展開は macOS に必ずある `/usr/bin/tar` に任せる (依存を増やさない)。配布物は署名も公証もしていないが、
+//!   Typball 自身がダウンロードしたファイルには隔離 (quarantine) の印が付かないので、入れ替えた後も
+//!   Gatekeeper の確認は出ない
+//!
 //! チャネル (設定 `[update] channel`):
 //! - stable: `releases/latest` (タグ `v1.2.3` を打った Release。pre-release は含まれない)。番号 (semver) で比べる
 //! - nightly: 固定タグ `nightly` の pre-release (ci.yml が既定ブランチへの push ごとに作り直す) を先に見る。
@@ -54,9 +67,16 @@ const SUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CANCELLED: &str = "cancelled";
 /// 更新後の再起動で新しいプロセスに渡す引数 (続けて古いプロセスの PID)
 pub const WAIT_PID_ARG: &str = "--wait-pid";
+/// 更新後の再起動で、開き直すファイルの前に付ける引数 (エディタで開く。main.rs の `parse_args`)
+const REOPEN_MODE_ARG: &str = "--edit";
 /// 古いプロセスの終了を待つ上限
-#[cfg(windows)]
 const WAIT_EXIT_TIMEOUT_MS: u32 = 30_000;
+/// macOS で .app を入れ替えるときの作業フォルダ (.app の隣に作る) の名前の頭。続けて PID
+#[cfg(any(target_os = "macos", test))]
+const STAGING_PREFIX: &str = ".Typball-update-";
+/// 作業フォルダの中で、退避した古い .app に付ける名前
+#[cfg(any(target_os = "macos", test))]
+const OLD_BUNDLE_NAME: &str = "old.app";
 
 /// Release の添付ファイル
 #[derive(Debug, Clone, Deserialize)]
@@ -122,7 +142,7 @@ pub enum Check {
 /// 実行ファイルの配置
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
-    /// zip を展開しただけ (exe を直接入れ替える)
+    /// zip を展開しただけ (exe を直接入れ替える)。macOS の .app もこちら (.app ごと入れ替える)
     Portable,
     /// インストーラーで入れた (setup.exe を実行し直す)
     Installer,
@@ -444,13 +464,74 @@ pub fn install_kind() -> InstallKind {
 
 /// この環境向けの添付の名前 (release.yml / ci.yml の命名に合わせる)。自動更新できない環境は None
 pub fn package_name(prefix: &str, kind: InstallKind) -> Option<String> {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        return Some(match kind {
+            InstallKind::Portable => format!("{prefix}-windows-x86_64.zip"),
+            InstallKind::Installer => format!("{prefix}-windows-x86_64-setup.exe"),
+        });
+    }
+    // macOS: 入れ替えられる .app から動いているときだけ
+    #[cfg(target_os = "macos")]
+    if kind == InstallKind::Portable && replaceable_bundle().is_some() {
+        return macos_package_name(prefix, std::env::consts::ARCH);
+    }
+    None
+}
+
+/// macOS 向けの添付の名前。配布しているのは Apple シリコン (aarch64) と Intel (x86_64)
+#[cfg(any(target_os = "macos", test))]
+fn macos_package_name(prefix: &str, arch: &str) -> Option<String> {
+    matches!(arch, "aarch64" | "x86_64").then(|| format!("{prefix}-macos-{arch}.tar.gz"))
+}
+
+/// 実行ファイル `exe` が `X.app/Contents/MacOS/<名前>` にあれば、その .app
+#[cfg(any(target_os = "macos", test))]
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app")
+        .then(|| app.to_path_buf())
+}
+
+/// 動いている .app (シンボリックリンクは辿る)
+#[cfg(target_os = "macos")]
+fn current_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    bundle_of(&exe.canonicalize().unwrap_or(exe))
+}
+
+/// 動いている .app のうち、自動で入れ替えられるもの。Gatekeeper が読み取り専用の仮の場所から
+/// 動かしているとき (App Translocation。ダウンロードした .app を移動せずに開いたとき) と、
+/// .app かその置き場に書き込めないときは None
+#[cfg(target_os = "macos")]
+fn replaceable_bundle() -> Option<PathBuf> {
+    let app = current_bundle()?;
+    if app
+        .components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+    {
         return None;
     }
-    Some(match kind {
-        InstallKind::Portable => format!("{prefix}-windows-x86_64.zip"),
-        InstallKind::Installer => format!("{prefix}-windows-x86_64-setup.exe"),
-    })
+    (writable(app.parent()?) && writable(&app)).then_some(app)
+}
+
+/// 今の利用者が `path` に書き込めるか (access(2)。何も作らずに調べる)
+#[cfg(target_os = "macos")]
+fn writable(path: &Path) -> bool {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    const W_OK: c_int = 2;
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path は NUL で終わる生きた文字列
+    unsafe { access(path.as_ptr(), W_OK) == 0 }
 }
 
 impl Release {
@@ -585,24 +666,133 @@ pub fn sha256_hex(path: &Path) -> std::io::Result<String> {
 /// 成功したら呼び出し側は今のウィンドウをすべて閉じる
 pub fn apply(package: &Path, kind: InstallKind, reopen: &[PathBuf]) -> Result<(), String> {
     match kind {
-        InstallKind::Portable => {
-            let new_exe = extract_exe(package)?;
-            self_replace::self_replace(&new_exe).map_err(|e| format!("replace: {e}"))?;
-            let _ = fs::remove_file(&new_exe);
-            let _ = fs::remove_file(package);
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            // 新しいプロセスには自分の終了を待たせる (main.rs)。待たずに起動すると、まだ動いている
-            // 自分をシングルインスタンスの先行プロセスとみなし、ファイルを渡して終わってしまう
-            Command::new(exe)
-                .arg(WAIT_PID_ARG)
-                .arg(std::process::id().to_string())
-                .args(reopen)
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| format!("restart: {e}"))
-        }
+        InstallKind::Portable => apply_portable(package, reopen),
         InstallKind::Installer => run_installer(package, reopen),
     }
+}
+
+/// 再起動する Typball に渡す、ファイルを開き直すための引数。どれもエディタで開いていたファイルなので、
+/// 形式ごとの設定 (`open_mode`) がプレビューでもエディタで開き直すよう `--edit` を前に付ける (main.rs)
+fn reopen_args(reopen: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    if reopen.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(REOPEN_MODE_ARG.into())
+        .chain(reopen.iter().map(|p| p.clone().into_os_string()))
+        .collect()
+}
+
+/// zip から取り出した exe で自分を置き換え、新しい exe を起動する
+#[cfg(not(target_os = "macos"))]
+fn apply_portable(package: &Path, reopen: &[PathBuf]) -> Result<(), String> {
+    let new_exe = extract_exe(package)?;
+    self_replace::self_replace(&new_exe).map_err(|e| format!("replace: {e}"))?;
+    let _ = fs::remove_file(&new_exe);
+    let _ = fs::remove_file(package);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 新しいプロセスには自分の終了を待たせる (main.rs)。待たずに起動すると、まだ動いている
+    // 自分をシングルインスタンスの先行プロセスとみなし、ファイルを渡して終わってしまう
+    Command::new(exe)
+        .arg(WAIT_PID_ARG)
+        .arg(std::process::id().to_string())
+        .args(reopen_args(reopen))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("restart: {e}"))
+}
+
+/// tar.gz から取り出した .app で動いている .app を置き換え、新しい .app を起動する。
+/// 古い .app は作業フォルダに退避したままにし (自分はまだそこから動いている)、新しいプロセスが消す
+#[cfg(target_os = "macos")]
+fn apply_portable(package: &Path, reopen: &[PathBuf]) -> Result<(), String> {
+    let app = replaceable_bundle()
+        .ok_or_else(|| "not running from a replaceable application bundle".to_string())?;
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_os_string()))
+        .ok_or_else(|| "executable name is unknown".to_string())?;
+    let staging = staging_dir(&app, std::process::id())
+        .ok_or_else(|| format!("{}: no parent folder", app.display()))?;
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let replaced = extract_bundle(package, &staging).and_then(|new_app| {
+        // 別物を置かないよう、同じ名前の実行ファイルが入っていることを確かめる
+        let new_exe = new_app.join("Contents").join("MacOS").join(&exe_name);
+        if !new_exe.is_file() {
+            return Err(format!("{} not found in package", new_exe.display()));
+        }
+        swap_bundle(&app, &new_app, &staging.join(OLD_BUNDLE_NAME))
+    });
+    if let Err(e) = replaced {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let _ = fs::remove_file(package);
+    // `open -n`: 自分 (同じバンドル ID) がまだ動いていても新しいプロセスを起こす。新しいプロセスには
+    // 自分の終了を待たせる (main.rs)。待たないと、自分をシングルインスタンスの先行プロセスとみなして
+    // ファイルを渡して終わってしまう。open の終了は待たない (起動の完了まで戻らないことがある)
+    Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(&app)
+        .arg("--args")
+        .arg(WAIT_PID_ARG)
+        .arg(std::process::id().to_string())
+        .args(reopen_args(reopen))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("restart: {e}"))
+}
+
+/// .app を入れ替えるときの作業フォルダ (.app と同じフォルダ = 同じボリュームに置く)
+#[cfg(any(target_os = "macos", test))]
+fn staging_dir(app: &Path, pid: u32) -> Option<PathBuf> {
+    Some(app.parent()?.join(format!("{STAGING_PREFIX}{pid}")))
+}
+
+/// tar.gz を `dir` に展開し、その直下にある .app を返す
+#[cfg(target_os = "macos")]
+fn extract_bundle(package: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let out = Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(package)
+        .arg("-C")
+        .arg(dir)
+        .output()
+        .map_err(|e| format!("tar: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "tar: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| p.extension().is_some_and(|e| e == "app") && p.is_dir())
+        .ok_or_else(|| format!("no application bundle in {}", package.display()))
+}
+
+/// `current` を `backup` へ退避し、`new` を `current` の場所へ移す。移せなければ元に戻す
+#[cfg(any(target_os = "macos", test))]
+fn swap_bundle(current: &Path, new: &Path, backup: &Path) -> Result<(), String> {
+    fs::rename(current, backup).map_err(|e| format!("move {}: {e}", current.display()))?;
+    if let Err(e) = fs::rename(new, current) {
+        let _ = fs::rename(backup, current);
+        return Err(format!("replace {}: {e}", current.display()));
+    }
+    Ok(())
+}
+
+/// 更新で再起動した後、古いプロセス `old_pid` が終わってから呼ぶ: 入れ替えのときに作った作業フォルダ
+/// (退避した古い .app) を消す。macOS 以外では何もしない
+pub fn finish_update(old_pid: u32) {
+    #[cfg(target_os = "macos")]
+    if let Some(staging) = current_bundle().and_then(|app| staging_dir(&app, old_pid)) {
+        let _ = fs::remove_dir_all(staging);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = old_pid;
 }
 
 /// プロセス `pid` の終了を待つ (上限 30 秒)。もう無ければすぐ戻る
@@ -622,11 +812,32 @@ pub fn wait_for_exit(pid: u32) {
     }
 }
 
-/// zip 版の自己更新は Windows だけ
-#[cfg(not(windows))]
-pub fn wait_for_exit(_pid: u32) {}
+/// プロセス `pid` の終了を待つ (上限 30 秒)。もう無ければすぐ戻る
+#[cfg(unix)]
+pub fn wait_for_exit(pid: u32) {
+    use std::ffi::c_int;
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    const EPERM: i32 = 1;
+    // 0 以下はプロセスグループを指してしまうので相手にしない
+    let Some(pid) = c_int::try_from(pid).ok().filter(|p| *p > 0) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(WAIT_EXIT_TIMEOUT_MS.into());
+    while std::time::Instant::now() < deadline {
+        // SAFETY: シグナル 0 は何も送らず、プロセスがあるかどうかだけを調べる
+        let alive = unsafe { kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(EPERM);
+        if !alive {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// zip から実行ファイル (自分と同じ名前) を取り出す
+#[cfg(not(target_os = "macos"))]
 fn extract_exe(zip_path: &Path) -> Result<PathBuf, String> {
     let exe_name = std::env::current_exe()
         .ok()
@@ -685,9 +896,12 @@ fn run_installer(_setup: &Path, _reopen: &[PathBuf]) -> Result<(), String> {
 /// サイレント実行し、終わったら `exe` を `reopen` のファイル付きで起動して自分 (バッチ) を消す。
 /// ping は sleep の代わり (コンソールが無いと timeout が使えない)
 fn installer_script(setup: &Path, exe: &Path, pid: u32, reopen: &[PathBuf]) -> String {
-    let args: String = reopen
+    let args: String = reopen_args(reopen)
         .iter()
-        .map(|p| format!(" \"{}\"", p.display()))
+        .map(|a| match a.to_string_lossy() {
+            a if a == REOPEN_MODE_ARG => format!(" {a}"),
+            a => format!(" \"{a}\""),
+        })
         .collect();
     format!(
         "@echo off\r\n\
@@ -908,6 +1122,127 @@ mod tests {
     }
 
     #[test]
+    fn macos_package_and_bundle_are_found() {
+        assert_eq!(
+            macos_package_name("typball-nightly", "aarch64").as_deref(),
+            Some("typball-nightly-macos-aarch64.tar.gz")
+        );
+        assert_eq!(
+            macos_package_name("typball-1.2.3", "x86_64").as_deref(),
+            Some("typball-1.2.3-macos-x86_64.tar.gz")
+        );
+        assert!(macos_package_name("typball-1.2.3", "riscv64").is_none());
+
+        let app = Path::new("/Applications/Typball.app");
+        assert_eq!(
+            bundle_of(Path::new(
+                "/Applications/Typball.app/Contents/MacOS/Typball"
+            ))
+            .as_deref(),
+            Some(app)
+        );
+        // cargo build の実行ファイルや、.app の中でも別の場所にあるものは対象外
+        assert!(bundle_of(Path::new("/src/Typball/target/release/Typball")).is_none());
+        assert!(bundle_of(Path::new("/Applications/Typball.app/Contents/Typball")).is_none());
+        assert!(bundle_of(Path::new("/Applications/Typball/Contents/MacOS/Typball")).is_none());
+        assert_eq!(
+            staging_dir(app, 42).as_deref(),
+            Some(Path::new("/Applications/.Typball-update-42"))
+        );
+        // テストの実行ファイルは .app の中に無いので、自動では入れ替えない
+        #[cfg(target_os = "macos")]
+        assert!(package_name("typball-1.2.3", InstallKind::Portable).is_none());
+    }
+
+    /// 中身が 1 ファイルの偽の .app を作る
+    fn fake_bundle(app: &Path, mark: &str) {
+        let dir = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Typball"), mark).unwrap();
+    }
+
+    fn bundle_mark(app: &Path) -> String {
+        fs::read_to_string(app.join("Contents").join("MacOS").join("Typball")).unwrap()
+    }
+
+    #[test]
+    fn bundle_is_swapped_and_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("typball-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Typball.app");
+        let staging = staging_dir(&app, 7).unwrap();
+        let new = staging.join("Typball.app");
+        let backup = staging.join(OLD_BUNDLE_NAME);
+        fake_bundle(&app, "old");
+        fake_bundle(&new, "new");
+
+        swap_bundle(&app, &new, &backup).unwrap();
+        assert_eq!(bundle_mark(&app), "new");
+        assert_eq!(bundle_mark(&backup), "old");
+        assert!(!new.exists());
+
+        // 新しい .app が無ければ、退避した .app を元の場所へ戻す
+        fs::remove_dir_all(&backup).unwrap();
+        assert!(swap_bundle(&app, &new, &backup).is_err());
+        assert_eq!(bundle_mark(&app), "new");
+        assert!(!backup.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_is_extracted_from_tar_gz() {
+        let dir = std::env::temp_dir().join(format!("typball-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // release.yml / ci.yml と同じ形: .app と README などを並べて固める
+        let stage = dir.join("stage");
+        fake_bundle(&stage.join("Typball.app"), "packed");
+        fs::write(stage.join("README.md"), "readme").unwrap();
+        let package = dir.join("typball-1.2.3-macos-x86_64.tar.gz");
+        let status = Command::new("/usr/bin/tar")
+            .arg("-C")
+            .arg(&stage)
+            .arg("-czf")
+            .arg(&package)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let app = extract_bundle(&package, &out).unwrap();
+        assert_eq!(app, out.join("Typball.app"));
+        assert_eq!(bundle_mark(&app), "packed");
+
+        // .app が入っていない配布物・壊れた配布物は受け付けない
+        let empty = dir.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(&package, b"not a tar").unwrap();
+        assert!(extract_bundle(&package, &empty).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waits_until_the_process_is_gone() {
+        let mut child = Command::new("/bin/sleep").arg("0.3").spawn().unwrap();
+        let pid = child.id();
+        // 終わったプロセスは親が回収するまで残るので、別スレッドで回収する
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        let started = std::time::Instant::now();
+        wait_for_exit(pid);
+        let waited = started.elapsed();
+        reaper.join().unwrap();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+        // もう無いプロセスならすぐ戻る
+        let started = std::time::Instant::now();
+        wait_for_exit(pid);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn installer_script_waits_then_runs_setup_and_restarts() {
         let script = installer_script(
             Path::new("C:\\tmp\\typball-1.0.0-windows-x86_64-setup.exe"),
@@ -919,8 +1254,22 @@ mod tests {
         assert!(script.contains(
             "\"C:\\tmp\\typball-1.0.0-windows-x86_64-setup.exe\" /VERYSILENT /SUPPRESSMSGBOXES"
         ));
-        assert!(script
-            .contains("start \"\" \"C:\\Apps\\Typball\\Typball.exe\" \"C:\\docs\\a b.md\"\r\n"));
+        assert!(script.contains(
+            "start \"\" \"C:\\Apps\\Typball\\Typball.exe\" --edit \"C:\\docs\\a b.md\"\r\n"
+        ));
+        // 開き直すファイルが無ければ、引数も付けない
+        let script = installer_script(
+            Path::new("C:\\tmp\\setup.exe"),
+            Path::new("C:\\Apps\\Typball\\Typball.exe"),
+            4242,
+            &[],
+        );
+        assert!(script.contains("start \"\" \"C:\\Apps\\Typball\\Typball.exe\"\r\n"));
+        assert!(reopen_args(&[]).is_empty());
+        assert_eq!(
+            reopen_args(&[PathBuf::from("a.md"), PathBuf::from("b.typ")]),
+            ["--edit", "a.md", "b.typ"]
+        );
         assert!(script.ends_with("del \"%~f0\"\r\n"));
     }
 
