@@ -512,6 +512,8 @@ macOS では、選択中の開発ツール (`xcode-select -p`) で C++ がコン
 そのビルドに限って Command Line Tools (`/Library/Developer/CommandLineTools`) を使います。
 Command Line Tools に古い版の空の `usr/include/c++/v1` が残っていて `<cstdio>` などが見つからない場合も、
 そのビルドに限って SDK の libc++ ヘッダーを先に探させて回避します (どちらも、直し方をメッセージに出します)。
+C++ コンパイラの版が前回のビルドと違うとき (Xcode / Command Line Tools の更新、上の切り替えなど) は、
+`target/` の wxWidgets を組み直します (10 分以上。wxWidgets のプリコンパイル済みヘッダーは、作ったコンパイラでしか読めないため)。
 `Typball.app` の Info.plist は [`installer/macos/Info.plist`](installer/macos/Info.plist) から作ります。
 
 環境変数は build.cmd と同じ `TYPBALL_PROFILE` (`debug`) と `TYPBALL_DRY_RUN` (`1`) が使えます。

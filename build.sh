@@ -15,6 +15,7 @@
 #
 #  選択中の Xcode が使えない場合 (ライセンスに未同意など) は、このビルドに限って
 #  Command Line Tools (/Library/Developer/CommandLineTools) を使う。
+#  前回と違う版の C++ コンパイラでビルドするときは、wxWidgets を組み直す (check_wx_compiler)。
 #
 #  環境変数:
 #    TYPBALL_PROFILE=debug   debug ビルド (既定: release)
@@ -341,6 +342,44 @@ setup_linux() {
     done
 }
 
+# ------------------------------------------------------ wxWidgets cache ----
+# wxWidgets を組んだ C++ コンパイラが今のものと違えば、wxWidgets を組み直させる (macOS)。
+# target/ に残る wxWidgets のプリコンパイル済みヘッダー (PCH) は、作ったコンパイラでしか読めない。
+# 違う版で続きをビルドすると "PCH file built from a different branch" で失敗し、dist/ は古いままになる。
+# コンパイラは Xcode / Command Line Tools の更新のほか、このスクリプトの切り替えでも変わる
+# (Xcode のライセンスに同意する前は Command Line Tools、同意した後は Xcode を使う、など)。
+# 組んだときの版は CMake の記録 (CMakeCXXCompiler.cmake) から読む。cargo build を直接実行した
+# ビルドも対象になる。ダウンロードした wxWidgets のソース (target/<profile>/wxWidgets) は残す
+check_wx_compiler() {
+    local dir="${CARGO_TARGET_DIR:-target}/$PROFILE"
+    local sys_dir="${WXDRAGON_SYS_BUILD_DIR:-$dir/wxdragon_sys_cmake_build}"
+    local wx_dir="${WXWIDGETS_BUILD_DIR:-$dir/wxwidgets_cmake_build}"
+    local rec compiler built now
+    # CMake の版ごとにフォルダができるので、いちばん新しい記録を見る
+    rec="$(ls -t "$sys_dir"/build/CMakeFiles/*/CMakeCXXCompiler.cmake 2>/dev/null | head -n 1)"
+    [ -n "$rec" ] || return 0
+    # 版の書き方が分かっている Apple の clang だけを比べる (分からないものは組み直さない)
+    grep -q '^set(CMAKE_CXX_COMPILER_ID "AppleClang")' "$rec" || return 0
+    compiler="$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")$/\1/p' "$rec" | head -n 1)"
+    built="$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\(.*\)")$/\1/p' "$rec" | head -n 1)"
+    [ -n "$built" ] && [ -x "$compiler" ] || return 0
+    # CMake と同じ形 (major.minor.patch.build) の版を、同じコンパイラ (/usr/bin/c++ なら今の開発ツール) に聞く
+    now="$(printf '__clang_major__ __clang_minor__ __clang_patchlevel__ __apple_build_version__\n' \
+        | "$compiler" -E -P -x c++ - 2>/dev/null | tail -n 1 | tr ' ' '.')"
+    case "$now" in
+        ""|*[!0-9.]*) return 0 ;;
+    esac
+    [ "$now" = "$built" ] && return 0
+
+    say "wxWidgets was built with another C++ compiler (clang $built; now clang $now)."
+    note "Its precompiled headers only work with the compiler that made them:"
+    note "rebuilding wxWidgets (10+ minutes)."
+    run rm -rf "$sys_dir" "$wx_dir" || die "Could not remove the old wxWidgets build."
+    # build.rs はコンパイラが変わっても再実行されないので、wxdragon-sys の成果物を消して再実行させる
+    # shellcheck disable=SC2086
+    run cargo clean $CARGO_FLAGS -p wxdragon-sys || die "cargo clean -p wxdragon-sys failed."
+}
+
 # -------------------------------------------------------------- package ----
 package_macos() {
     # ci.yml の「Package (macOS .app)」と同じ形の .app を dist/ に作る。
@@ -394,6 +433,7 @@ case "$OS" in
         ;;
 esac
 ensure_rust
+[ "$OS" = "Darwin" ] && check_wx_compiler
 
 echo
 say "Running cargo build (the first build compiles wxWidgets and takes 10+ minutes)"
