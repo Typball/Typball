@@ -15,13 +15,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use wxdragon::dc::{Point as DcPoint, PolygonFillMode};
 use wxdragon::prelude::*;
 
 use crate::editor::rgb;
 use crate::gutter::drawing_panel;
 use crate::i18n::{tr, tr_args};
-use crate::theme::{self, fill_round_rect, Dip};
+use crate::theme::{self, fill_round_rect, Dip, Icon};
 
 /// ボタンの大きさと部品の間隔 (DIP)
 const BTN: i32 = 24;
@@ -268,9 +267,19 @@ impl IconButton {
 }
 
 /// ボタンの絵 (中心座標)。座標は DIP で書き、`dip` で実ピクセルに直す
-fn paint_glyph(dc: &dyn DeviceContext, glyph: Glyph, cx: i32, cy: i32, dip: Dip, fg: u32, bg: u32) {
+pub(crate) fn paint_glyph(
+    dc: &dyn DeviceContext,
+    glyph: Glyph,
+    cx: i32,
+    cy: i32,
+    dip: Dip,
+    fg: u32,
+    bg: u32,
+) {
     let d = |v: i32| dip.px(v);
     let pen = dip.pen();
+    // 細い線 (100% で 1px) は、拡大率を変えても崩れないようにこの筆で描く
+    let icon = Icon::new(dc, cx, cy, dip);
     dc.set_pen(rgb(fg), pen, PenStyle::Solid);
     match glyph {
         Glyph::ZoomOut | Glyph::ZoomIn => {
@@ -280,20 +289,19 @@ fn paint_glyph(dc: &dyn DeviceContext, glyph: Glyph, cx: i32, cy: i32, dip: Dip,
             dc.draw_circle(ox, oy, d(6));
             dc.set_pen(rgb(fg), (pen * 2).max(2), PenStyle::Solid);
             dc.draw_line(ox + d(4), oy + d(4), cx + d(7), cy + d(7));
-            dc.set_pen(rgb(fg), pen, PenStyle::Solid);
-            dc.draw_line(ox - d(3), oy, ox + d(4), oy);
+            let lens = Icon::new(dc, ox, oy, dip);
+            lens.line(fg, (-3, 0), (4, 0));
             if glyph == Glyph::ZoomIn {
-                dc.draw_line(ox, oy - d(3), ox, oy + d(4));
+                lens.line(fg, (0, -3), (0, 4));
             }
         }
         Glyph::Prev | Glyph::Next => {
             // 矢印: 軸 + 三角の矢じり
             let s = if glyph == Glyph::Prev { -1 } else { 1 };
-            dc.draw_line(cx - s * d(7), cy, cx + s * d(3), cy);
-            dc.set_brush(rgb(fg), BrushStyle::Solid);
-            let pts =
-                [(3, -5), (8, 0), (3, 5)].map(|(x, y)| DcPoint::new(cx + s * d(x), cy + d(y)));
-            dc.draw_polygon(&pts, 0, 0, PolygonFillMode::OddEven);
+            icon.line(fg, (-7 * s, 0), (3 * s, 0));
+            // 矢じりは先端を基準に描く
+            icon.shifted(8 * s, 0)
+                .polygon(fg, fg, &[(-5 * s, -5), (0, 0), (-5 * s, 5)]);
         }
         Glyph::SyncToPreview | Glyph::SyncToEditor => {
             // 2 本の縦線 (左がエディタ、右がプレビューのスクロール位置) と、動かす側から合わせる側への矢印。
@@ -301,13 +309,10 @@ fn paint_glyph(dc: &dyn DeviceContext, glyph: Glyph, cx: i32, cy: i32, dip: Dip,
             let s = if glyph == Glyph::SyncToPreview { 1 } else { -1 };
             dc.set_pen(rgb(fg), (pen * 2).max(2), PenStyle::Solid);
             dc.draw_line(cx - s * d(8), cy - d(6), cx - s * d(8), cy + d(7));
-            dc.set_pen(rgb(fg), pen, PenStyle::Solid);
-            dc.draw_line(cx + s * d(8), cy - d(6), cx + s * d(8), cy + d(7));
-            dc.draw_line(cx - s * d(4), cy, cx + s * d(1), cy);
-            dc.set_brush(rgb(fg), BrushStyle::Solid);
-            let pts =
-                [(1, -4), (5, 0), (1, 4)].map(|(x, y)| DcPoint::new(cx + s * d(x), cy + d(y)));
-            dc.draw_polygon(&pts, 0, 0, PolygonFillMode::OddEven);
+            icon.line(fg, (8 * s, -6), (8 * s, 7));
+            icon.line(fg, (-4 * s, 0), (s, 0));
+            icon.shifted(5 * s, 0)
+                .polygon(fg, fg, &[(-4 * s, -4), (0, 0), (-4 * s, 4)]);
         }
     }
 }

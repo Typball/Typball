@@ -16,7 +16,7 @@ use wxdragon::prelude::*;
 use crate::editor::rgb;
 use crate::gutter::drawing_panel;
 use crate::i18n::tr;
-use crate::theme::{self, contains, fill_round_rect, mouse_pos, Dip};
+use crate::theme::{self, contains, fill_round_rect, mouse_pos, Dip, Icon};
 
 // 寸法は DIP (拡大率 100% 換算)。使うときに `Dip::px` で実ピクセルに直す
 const BTN: i32 = 24;
@@ -402,10 +402,19 @@ impl Palette {
 }
 
 /// ボタンの絵 (中心座標)。座標は DIP で書き、`dip` で実ピクセルに直す
-fn paint_glyph(dc: &dyn DeviceContext, item: ToolItem, cx: i32, cy: i32, dip: Dip, enabled: bool) {
+pub(crate) fn paint_glyph(
+    dc: &dyn DeviceContext,
+    item: ToolItem,
+    cx: i32,
+    cy: i32,
+    dip: Dip,
+    enabled: bool,
+) {
     let d = |v: i32| dip.px(v);
     let pen = dip.pen();
     let c = Palette::new(enabled);
+    // 細い線 (100% で 1px) と、それで囲んだ矩形は、拡大率を変えても崩れないようにこの筆で描く
+    let icon = Icon::new(dc, cx, cy, dip);
     let pts = |list: &[(i32, i32)]| -> Vec<DcPoint> {
         list.iter()
             .map(|(x, y)| DcPoint::new(cx + d(*x), cy + d(*y)))
@@ -447,16 +456,9 @@ fn paint_glyph(dc: &dyn DeviceContext, item: ToolItem, cx: i32, cy: i32, dip: Di
         // 弧の片方の端から下へ伸ばす
         let tail_x = cx + d(6) * dir;
         dc.draw_line(tail_x, cy + d(2), tail_x, cy + d(5));
-        // 矢じり (弧のもう一方の端、下向き)
-        dc.set_pen(rgb(c.fg), pen, PenStyle::Solid);
-        dc.set_brush(rgb(c.fg), BrushStyle::Solid);
-        let hx = -6 * dir;
-        dc.draw_polygon(
-            &pts(&[(hx - 4, 1), (hx + 4, 1), (hx, 6)]),
-            0,
-            0,
-            PolygonFillMode::OddEven,
-        );
+        // 矢じり (弧のもう一方の端、下向き。先端を基準に描く)
+        icon.shifted(-6 * dir, 6)
+            .polygon(c.fg, c.fg, &[(-4, -5), (4, -5), (0, 0)]);
     };
     match item {
         ToolItem::New => {
@@ -494,21 +496,17 @@ fn paint_glyph(dc: &dyn DeviceContext, item: ToolItem, cx: i32, cy: i32, dip: Di
                 0,
                 PolygonFillMode::OddEven,
             );
-            dc.set_pen(rgb(c.floppy_edge), pen, PenStyle::Solid);
-            dc.set_brush(rgb(c.paper), BrushStyle::Solid);
-            dc.draw_rectangle(cx - d(5), cy + d(1), d(10), d(7));
-            dc.set_brush(rgb(blend(c.floppy, 0xffffff, 0.55)), BrushStyle::Solid);
-            dc.draw_rectangle(cx - d(4), cy - d(8), d(8), d(6));
-            dc.set_brush(rgb(c.floppy_edge), BrushStyle::Solid);
-            dc.draw_rectangle(cx + d(1), cy - d(7), d(2), d(4));
+            icon.rect(c.floppy_edge, Some(c.paper), -5, 1, 10, 7);
+            let shutter = blend(c.floppy, 0xffffff, 0.55);
+            icon.rect(c.floppy_edge, Some(shutter), -4, -8, 8, 6);
+            icon.rect(c.floppy_edge, Some(c.floppy_edge), 1, -7, 2, 4);
         }
         ToolItem::Undo => curved_arrow(1),
         ToolItem::Redo => curved_arrow(-1),
         ToolItem::Cut => {
             // はさみ: 交差する 2 枚の刃と下の 2 つの輪
-            dc.set_pen(rgb(c.fg), pen, PenStyle::Solid);
-            dc.draw_line(cx - d(4), cy - d(9), cx + d(3), cy + d(3));
-            dc.draw_line(cx + d(4), cy - d(9), cx - d(3), cy + d(3));
+            icon.line(c.fg, (-4, -9), (3, 3));
+            icon.line(c.fg, (4, -9), (-3, 3));
             dc.set_brush(rgb(c.fg), BrushStyle::Transparent);
             dc.set_pen(rgb(c.fg), (pen * 2).max(2), PenStyle::Solid);
             dc.draw_circle(cx - d(4), cy + d(5), d(3));
@@ -517,9 +515,8 @@ fn paint_glyph(dc: &dyn DeviceContext, item: ToolItem, cx: i32, cy: i32, dip: Di
         ToolItem::Copy => {
             paper(-8, -8, 10, 12);
             paper(-2, -3, 10, 12);
-            dc.set_pen(rgb(c.line), pen, PenStyle::Solid);
             for y in [2, 5] {
-                dc.draw_line(cx + d(0), cy + d(y), cx + d(6), cy + d(y));
+                icon.line(c.line, (0, y), (6, y));
             }
         }
         ToolItem::Paste => {
@@ -527,9 +524,7 @@ fn paint_glyph(dc: &dyn DeviceContext, item: ToolItem, cx: i32, cy: i32, dip: Di
             dc.set_pen(rgb(blend(c.board, 0x000000, 0.3)), pen, PenStyle::Solid);
             dc.set_brush(rgb(c.board), BrushStyle::Solid);
             dc.draw_rounded_rectangle(cx - d(8), cy - d(7), d(13), d(16), dip.pxf(2.0));
-            dc.set_brush(rgb(c.fg), BrushStyle::Solid);
-            dc.set_pen(rgb(c.fg), pen, PenStyle::Solid);
-            dc.draw_rectangle(cx - d(4), cy - d(9), d(5), d(3));
+            icon.rect(c.fg, Some(c.fg), -4, -9, 5, 3);
             paper(-1, -2, 9, 11);
         }
         ToolItem::Find | ToolItem::Replace => {
@@ -552,22 +547,13 @@ fn paint_glyph(dc: &dyn DeviceContext, item: ToolItem, cx: i32, cy: i32, dip: Di
             );
             if item == ToolItem::Replace {
                 // 右上: 右向きの矢印 (下) と左向きの矢印 (上)
-                dc.set_pen(rgb(c.accent), pen, PenStyle::Solid);
-                dc.set_brush(rgb(c.accent), BrushStyle::Solid);
-                dc.draw_line(cx + d(1), cy - d(7), cx + d(9), cy - d(7));
-                dc.draw_polygon(
-                    &pts(&[(1, -7), (4, -10), (4, -4)]),
-                    0,
-                    0,
-                    PolygonFillMode::OddEven,
-                );
-                dc.draw_line(cx + d(1), cy - d(1), cx + d(9), cy - d(1));
-                dc.draw_polygon(
-                    &pts(&[(9, -1), (6, -4), (6, 2)]),
-                    0,
-                    0,
-                    PolygonFillMode::OddEven,
-                );
+                // (どちらも矢じりの先端を基準に描く)
+                let left = icon.shifted(1, -7);
+                left.line(c.accent, (0, 0), (8, 0));
+                left.polygon(c.accent, c.accent, &[(0, 0), (3, -3), (3, 3)]);
+                let right = icon.shifted(9, -1);
+                right.line(c.accent, (-8, 0), (0, 0));
+                right.polygon(c.accent, c.accent, &[(0, 0), (-3, -3), (-3, 3)]);
             }
         }
     }

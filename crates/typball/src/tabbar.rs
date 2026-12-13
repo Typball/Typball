@@ -23,7 +23,9 @@ use crate::filetype::FileType;
 use crate::gutter::drawing_panel;
 use wxdragon::dc::{MemoryDC, Point as DcPoint, PolygonFillMode};
 
-use crate::theme::{self, contains, draw_cross, ellipsize, fill_round_rect, mouse_pos, Badge, Dip};
+use crate::theme::{
+    self, contains, draw_cross, ellipsize, fill_round_rect, mouse_pos, Badge, Dip, Icon,
+};
 
 /// バーの外へドラッグしたときの行き先 (呼び出し側が判定する)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -700,16 +702,7 @@ impl TabBar {
                 Some(r) => r.x,
                 None => st.rects.last().map(|r| r.x + r.width).unwrap_or(d(4)),
             };
-            dc.set_pen(rgb(theme::ui().drop_marker), 1, PenStyle::Solid);
-            dc.set_brush(rgb(theme::ui().drop_marker), BrushStyle::Solid);
-            let bar = d(3);
-            dc.draw_rectangle(x - bar / 2, d(2), bar, height - d(3));
-            let tri = [
-                DcPoint::new(x - d(5), 0),
-                DcPoint::new(x + d(6), 0),
-                DcPoint::new(x, d(6)),
-            ];
-            dc.draw_polygon(&tri, 0, 0, PolygonFillMode::OddEven);
+            paint_drop_marker(&dc, x, 0, height, dip);
         }
         // つかんでいるタブはポインタに追従させて最後に (一番手前に) 描く
         if let Some(d) = dragging {
@@ -823,12 +816,28 @@ impl TabBar {
                 dc,
                 c.x + c.width / 2,
                 c.y + c.height / 2,
-                d(7),
-                dip.pen(),
+                3,
+                dip,
                 if hot { 0xffffff } else { theme::ui().text_dim },
             );
         }
     }
+}
+
+/// 別のウィンドウからドラッグされているタブの挿入位置の印: x を中心にした縦棒と、上端の下向きの三角。
+/// `top` はバーの上端、`height` はバーの高さ
+pub(crate) fn paint_drop_marker(dc: &dyn DeviceContext, x: i32, top: i32, height: i32, dip: Dip) {
+    let d = |v: i32| dip.px(v);
+    dc.set_pen(rgb(theme::ui().drop_marker), 1, PenStyle::Solid);
+    dc.set_brush(rgb(theme::ui().drop_marker), BrushStyle::Solid);
+    let bar = d(3);
+    dc.draw_rectangle(x - bar / 2, top + d(2), bar, height - d(3));
+    let tri = [
+        DcPoint::new(x - d(5), top),
+        DcPoint::new(x + d(6), top),
+        DcPoint::new(x, top + d(6)),
+    ];
+    dc.draw_polygon(&tri, 0, 0, PolygonFillMode::OddEven);
 }
 
 /// タブに出す文字列 (未保存なら " *")
@@ -843,18 +852,15 @@ fn label_of(item: &TabItem) -> String {
 /// 種別のアイコン: テキストは罫線入りの紙、Markdown は青の "M"、Typst は青緑の "T"、図は橙の "D"。
 /// 左上 (x, y) に一辺 `size` px で描く (絵は 16px で設計してあり、`size` に合わせて拡大する)
 pub fn paint_icon(dc: &dyn DeviceContext, filetype: FileType, x: i32, y: i32, size: i32) {
-    let scale = size as f64 / ICON as f64;
-    let s = |v: i32| (v as f64 * scale).round() as i32;
-    let pen = s(1).max(1);
     match filetype {
         FileType::Txt => {
-            dc.set_pen(rgb(theme::ui().icon_edge), pen, PenStyle::Solid);
-            dc.set_brush(rgb(theme::ui().icon_paper), BrushStyle::Solid);
-            dc.draw_rectangle(x + s(2), y + s(1), s(12), s(14));
-            dc.set_pen(rgb(theme::ui().icon_line), pen, PenStyle::Solid);
+            // 絵の座標は左上からの 16px の升目
+            let icon = Icon::new(dc, x, y, Dip::scale(size as f64 / ICON as f64));
+            let ui = theme::ui();
+            icon.rect(ui.icon_edge, Some(ui.icon_paper), 2, 1, 12, 14);
             for i in 0..4 {
-                let ly = y + s(4 + i * 3);
-                dc.draw_line(x + s(4), ly, x + s(12 - if i == 3 { 4 } else { 0 }), ly);
+                let ly = 4 + i * 3;
+                icon.line(ui.icon_line, (4, ly), (if i == 3 { 8 } else { 12 }, ly));
             }
         }
         FileType::Md => badge(dc, x, y, size, 0x0b5cad, "M"),

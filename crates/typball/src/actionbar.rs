@@ -18,7 +18,7 @@ use crate::filetype::FileType;
 use crate::gutter::drawing_panel;
 use crate::i18n::tr;
 use crate::scintilla;
-use crate::theme::{self, contains, fill_round_rect, mouse_pos, Dip};
+use crate::theme::{self, contains, fill_round_rect, mouse_pos, Dip, Icon};
 
 // 寸法は DIP (拡大率 100% 換算)。使うときに `Dip::px` で実ピクセルに直す
 const BTN: i32 = 24;
@@ -201,7 +201,7 @@ fn bar_items(filetype: FileType) -> Vec<Action> {
 
 /// ボタンの絵 (中心座標)。座標は DIP で書き、`dip` で実ピクセルに直す。
 /// 文字の大きさは wx が描く先のウィンドウの DPI に合わせるので、ここでは換算しない
-fn paint_glyph(dc: &dyn DeviceContext, action: Action, cx: i32, cy: i32, dip: Dip) {
+pub(crate) fn paint_glyph(dc: &dyn DeviceContext, action: Action, cx: i32, cy: i32, dip: Dip) {
     let d = |v: i32| dip.px(v);
     let pen = dip.pen();
     let fg = theme::ui().text;
@@ -213,6 +213,8 @@ fn paint_glyph(dc: &dyn DeviceContext, action: Action, cx: i32, cy: i32, dip: Di
         let (w, h) = dc.get_text_extent(s);
         dc.draw_text(s, cx - w / 2, cy - h / 2);
     };
+    // 細い線 (100% で 1px) と、それで囲んだ矩形は、拡大率を変えても崩れないようにこの筆で描く
+    let icon = Icon::new(dc, cx, cy, dip);
     dc.set_pen(rgb(fg), pen, PenStyle::Solid);
     dc.set_brush(rgb(fg), BrushStyle::Solid);
     match action {
@@ -229,21 +231,20 @@ fn paint_glyph(dc: &dyn DeviceContext, action: Action, cx: i32, cy: i32, dip: Di
             dc.draw_rounded_rectangle(cx - d(1), cy - d(3), d(10), d(7), r);
             dc.set_pen(rgb(theme::ui().bar_bg), d(2), PenStyle::Solid);
             dc.draw_line(cx - d(1), cy - d(4), cx - d(1), cy + d(5));
-            dc.set_pen(rgb(fg), pen, PenStyle::Solid);
-            dc.draw_line(cx - d(3), cy, cx + d(3), cy);
+            icon.line(fg, (-3, 0), (3, 0));
         }
         Action::List => {
-            for i in 0..3 {
-                let y = cy + d(-6 + i * 6);
-                dc.draw_rectangle(cx - d(8), y - d(1), d(3), d(3));
-                dc.draw_line(cx - d(3), y, cx + d(8), y);
+            for y in [-6, 0, 6] {
+                // 点は行を基準に描く (どの行の点も同じ大きさになる)
+                let row = icon.shifted(0, y);
+                row.rect(fg, Some(fg), -8, -1, 3, 3);
+                row.line(fg, (-3, 0), (8, 0));
             }
         }
         Action::Quote => {
-            dc.draw_rectangle(cx - d(8), cy - d(7), d(3), d(14));
-            for i in 0..3 {
-                let y = cy + d(-5 + i * 5);
-                dc.draw_line(cx - d(2), y, cx + d(8), y);
+            icon.rect(fg, Some(fg), -8, -7, 3, 14);
+            for y in [-5, 0, 5] {
+                icon.line(fg, (-2, y), (8, y));
             }
         }
         Action::Export => {
@@ -256,10 +257,9 @@ fn paint_glyph(dc: &dyn DeviceContext, action: Action, cx: i32, cy: i32, dip: Di
             let accent = 0xc0392b;
             dc.set_pen(rgb(accent), (pen * 2).max(2), PenStyle::Solid);
             dc.draw_line(cx - d(3), cy + d(2), cx + d(6), cy + d(2));
-            dc.set_pen(rgb(accent), pen, PenStyle::Solid);
-            dc.set_brush(rgb(accent), BrushStyle::Solid);
-            let head = [(5, -2), (9, 2), (5, 6)].map(|(x, y)| DcPoint::new(cx + d(x), cy + d(y)));
-            dc.draw_polygon(&head, 0, 0, PolygonFillMode::OddEven);
+            // 矢じりは先端を基準に描く
+            icon.shifted(9, 2)
+                .polygon(accent, accent, &[(-4, -4), (0, 0), (-4, 4)]);
         }
     }
 }

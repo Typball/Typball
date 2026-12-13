@@ -19,7 +19,7 @@ use crate::editor::rgb;
 use crate::gutter::drawing_panel;
 use crate::i18n::tr;
 use crate::settings::PanePosition;
-use crate::theme::{self, contains, fill_round_rect, mouse_pos, Dip};
+use crate::theme::{self, contains, fill_round_rect, mouse_pos, Dip, Icon};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeaderButton {
@@ -294,26 +294,33 @@ impl PaneHeader {
             dc.set_pen(rgb(theme::ui().text_dim), dip.pen(), PenStyle::Solid);
             dc.set_brush(rgb(theme::ui().text_dim), BrushStyle::Solid);
             match button {
-                HeaderButton::Menu => {
-                    // 下向きの小さな三角
-                    let pts = [
-                        DcPoint::new(cx - d(4), cy - d(2)),
-                        DcPoint::new(cx + d(4), cy - d(2)),
-                        DcPoint::new(cx, cy + d(3)),
-                    ];
-                    dc.draw_polygon(&pts, 0, 0, PolygonFillMode::OddEven);
-                }
+                HeaderButton::Menu => paint_menu_icon(&dc, cx, cy, theme::ui().text_dim, dip),
                 HeaderButton::Float => {
                     paint_float_icon(&dc, cx, cy, theme::ui().text_dim, st.floating, dip)
                 }
-                HeaderButton::Collapse => paint_chevron(&dc, cx, cy, st.edge, dip),
+                HeaderButton::Collapse => {
+                    paint_chevron(&dc, cx, cy, theme::ui().text_dim, st.edge, dip)
+                }
             }
         }
     }
 }
 
+/// メニュー: 下向きの小さな三角
+pub(crate) fn paint_menu_icon(dc: &dyn DeviceContext, cx: i32, cy: i32, colour: u32, dip: Dip) {
+    let d = |v: i32| dip.px(v);
+    dc.set_pen(rgb(colour), dip.pen(), PenStyle::Solid);
+    dc.set_brush(rgb(colour), BrushStyle::Solid);
+    let pts = [
+        DcPoint::new(cx - d(4), cy - d(2)),
+        DcPoint::new(cx + d(4), cy - d(2)),
+        DcPoint::new(cx, cy + d(3)),
+    ];
+    dc.draw_polygon(&pts, 0, 0, PolygonFillMode::OddEven);
+}
+
 /// 切り離す: 枠から右上へ出る矢印。戻す: 枠へ向かう矢印
-fn paint_float_icon(
+pub(crate) fn paint_float_icon(
     dc: &dyn DeviceContext,
     cx: i32,
     cy: i32,
@@ -321,13 +328,9 @@ fn paint_float_icon(
     floating: bool,
     dip: Dip,
 ) {
-    let d = |v: i32| dip.px(v);
-    let line = |x1: i32, y1: i32, x2: i32, y2: i32| {
-        dc.draw_line(cx + d(x1), cy + d(y1), cx + d(x2), cy + d(y2));
-    };
-    dc.set_pen(rgb(colour), dip.pen(), PenStyle::Solid);
-    dc.set_brush(rgb(colour), BrushStyle::Transparent);
-    dc.draw_rectangle(cx - d(6), cy - d(2), d(8), d(8));
+    let icon = Icon::new(dc, cx, cy, dip);
+    let line = |x1: i32, y1: i32, x2: i32, y2: i32| icon.line(colour, (x1, y1), (x2, y2));
+    icon.rect(colour, None, -6, -2, 8, 8);
     if floating {
         line(5, -5, -1, 1);
         line(-1, 1, -1, -3);
@@ -340,7 +343,14 @@ fn paint_float_icon(
 }
 
 /// 折りたたむ向きの二重の山形 (左端へ «、右端へ »、下へ ⌄⌄)
-fn paint_chevron(dc: &dyn DeviceContext, cx: i32, cy: i32, edge: PanePosition, dip: Dip) {
+pub(crate) fn paint_chevron(
+    dc: &dyn DeviceContext,
+    cx: i32,
+    cy: i32,
+    colour: u32,
+    edge: PanePosition,
+    dip: Dip,
+) {
     let d = |v: i32| dip.px(v);
     let (dx, dy) = match edge {
         PanePosition::Left => (-1, 0),
@@ -348,13 +358,14 @@ fn paint_chevron(dc: &dyn DeviceContext, cx: i32, cy: i32, edge: PanePosition, d
         PanePosition::Bottom => (0, 1),
     };
     for k in [-2, 2] {
-        let (ox, oy) = (cx + dx * d(k), cy + dy * d(k));
+        // 山形は頂点を基準に描く (2 本の腕が、どの拡大率でも同じ 45 度になる)
+        let icon = Icon::new(dc, cx + dx * d(k), cy + dy * d(k), dip);
         if dy == 0 {
-            dc.draw_line(ox - dx * d(2), oy - d(4), ox + dx * d(2), oy);
-            dc.draw_line(ox + dx * d(2), oy, ox - dx * d(2), oy + d(4));
+            icon.shifted(dx * 2, 0)
+                .polyline(colour, &[(-dx * 4, -4), (0, 0), (-dx * 4, 4)]);
         } else {
-            dc.draw_line(ox - d(4), oy - d(2), ox, oy + d(2));
-            dc.draw_line(ox, oy + d(2), ox + d(4), oy - d(2));
+            icon.shifted(0, 2)
+                .polyline(colour, &[(-4, -4), (0, 0), (4, -4)]);
         }
     }
 }

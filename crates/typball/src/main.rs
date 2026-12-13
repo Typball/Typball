@@ -60,6 +60,7 @@ mod findbar;
 mod fonts;
 mod gutter;
 mod i18n;
+mod iconsheet;
 #[cfg(windows)]
 mod ime_win;
 mod indent;
@@ -240,6 +241,10 @@ fn main() {
         // ライト / ダーク。最初のウィンドウを作る前に決めておく (後からでも切り替えられるが、
         // 一度ライトで描いてから塗り直すのでちらつく)
         theme::init_ui(&loaded);
+        // 調査用: 自前で描くアイコンの見本を書いて終わる (環境変数 TYPBALL_ICON_SHEET)
+        if iconsheet::dump_if_requested() {
+            std::process::exit(0);
+        }
         // Typst の既定フォント (文書が #set text(font:) で指定しないときに使う)
         typball_core::set_default_text(&loaded.preview.font_face, loaded.preview.font_pt().into());
         // フォントの一覧ができたら、それを待って見送っていたプレビューを組む

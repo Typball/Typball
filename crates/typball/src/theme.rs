@@ -241,6 +241,11 @@ impl Dip {
         })
     }
 
+    /// 拡大率を直接指定する (アイコンの見本用。普段は [`Dip::of`] でウィンドウから取る)
+    pub fn scale(scale: f64) -> Dip {
+        Dip(scale)
+    }
+
     /// DIP → 実ピクセル
     pub fn px(self, v: i32) -> i32 {
         (v as f64 * self.0).round() as i32
@@ -328,12 +333,149 @@ pub fn fill_round_rect(
     dc.draw_rounded_rectangle(x, y, w, h, r);
 }
 
-/// × 印 (閉じるボタン)。`size` は × の一辺、`pen` は線の太さ (どちらも実ピクセル)
-pub fn draw_cross(dc: &dyn DeviceContext, cx: i32, cy: i32, size: i32, pen: i32, colour: u32) {
-    dc.set_pen(rgb(colour), pen, PenStyle::Solid);
-    let h = size / 2;
-    dc.draw_line(cx - h, cy - h, cx + h + 1, cy + h + 1);
-    dc.draw_line(cx - h, cy + h, cx + h + 1, cy - h - 1);
+/// アイコンの細い線 (拡大率 100% で太さ 1px の線) と、その線で囲んだ矩形を描く筆。
+/// 座標は絵の中心 (cx, cy) からの DIP で、100% のときの画素の番号と同じ。
+///
+/// 細い線を `set_pen(.., dip.pen(), ..)` + `draw_line` でそのまま描くと、拡大率 150% 以上で絵が崩れる:
+/// - 太さ 1 の線は終点の画素を描かないので、座標は「終点の 1 つ先」まで書く (7 画素の線は x から x + 7)。
+///   太さ 2 以上の線は終点まで塗り、さらに線の太さの半分だけ両端からはみ出す。同じ座標のまま太くすると、
+///   「1 つ先」のぶん (150% なら 2 画素) とはみ出しのぶんだけ終点側へ長くなる (矢印の軸が矢じりを突き抜け、
+///   × は右下へ寄り、紙の罫線は枠からはみ出す)
+/// - 矩形の幅も同じで、幅 w の枠は両端の画素の間が w − 1。w をそのまま拡大すると右と下の辺が外へずれる
+///
+/// ここでは、DIP の画素 v が実ピクセルの `px(v)` を中心にした太さ `pen()` の升目になると決めて、線が通る
+/// 最初と最後の升目の間を塗る。太さ 2 以上の多角形の枠 (頂点を中心に太る) と同じ決まりなので、線と
+/// 多角形を組み合わせた絵 (矢印の軸と矢じり) が拡大率を変えてもずれない。太さ 1 (100%・125% と、座標が
+/// 論理ピクセルの macOS / GTK) では今までどおり `draw_line` / `draw_rectangle` を呼ぶ
+pub struct Icon<'a> {
+    dc: &'a dyn DeviceContext,
+    cx: i32,
+    cy: i32,
+    dip: Dip,
+}
+
+impl<'a> Icon<'a> {
+    pub fn new(dc: &'a dyn DeviceContext, cx: i32, cy: i32, dip: Dip) -> Icon<'a> {
+        Icon { dc, cx, cy, dip }
+    }
+
+    /// DIP の画素 (x, y) の実ピクセルの位置
+    pub fn at(&self, x: i32, y: i32) -> (i32, i32) {
+        (self.cx + self.dip.px(x), self.cy + self.dip.px(y))
+    }
+
+    /// DIP の画素 (x, y) を中心にした筆。左右や上下が対称な部品 (矢じり、箇条書きの点) は、その対称の軸を
+    /// 中心にして描く: 座標は 1 つずつ実ピクセルに丸めるので、絵の中心からの座標のままだと、半端な拡大率
+    /// (125% など) では軸の両側で丸め方が食い違って 1px 非対称になる
+    pub fn shifted(&self, x: i32, y: i32) -> Icon<'a> {
+        let (cx, cy) = self.at(x, y);
+        Icon { cx, cy, ..*self }
+    }
+
+    /// 細い線。`draw_line` と同じく `to` の画素は描かない (`from` から `to` の 1 つ手前まで)
+    pub fn line(&self, colour: u32, from: (i32, i32), to: (i32, i32)) {
+        let pen = self.dip.pen();
+        let (x1, y1) = self.at(from.0, from.1);
+        if pen <= 1 {
+            let (x2, y2) = self.at(to.0, to.1);
+            self.dc.set_pen(rgb(colour), 1, PenStyle::Solid);
+            self.dc.draw_line(x1, y1, x2, y2);
+            return;
+        }
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let steps = dx.abs().max(dy.abs());
+        if steps == 0 {
+            return;
+        }
+        // 線が通る最後の画素 (終点の 1 つ手前)
+        let back = (steps - 1) as f64 / steps as f64;
+        let last = |from: i32, delta: i32, centre: i32| {
+            centre + (self.dip.pxf(from as f64 + delta as f64 * back)).round() as i32
+        };
+        let (x2, y2) = (last(from.0, dx, self.cx), last(from.1, dy, self.cy));
+        if x1 == x2 || y1 == y2 {
+            // 縦横の線は矩形で塗る (太いペンの線は端が丸く、どこまで塗るかが太さで変わる)
+            let half = pen / 2;
+            self.dc.set_pen(rgb(colour), 1, PenStyle::Solid);
+            self.dc.set_brush(rgb(colour), BrushStyle::Solid);
+            self.dc.draw_rectangle(
+                x1.min(x2) - half,
+                y1.min(y2) - half,
+                (x1 - x2).abs() + pen,
+                (y1 - y2).abs() + pen,
+            );
+        } else {
+            self.dc.set_pen(rgb(colour), pen, PenStyle::Solid);
+            self.dc.draw_line(x1, y1, x2, y2);
+        }
+    }
+
+    /// 細い折れ線。`draw_lines` と同じく最後の点の画素は描かない。
+    /// 角でつながる線は、[`Icon::line`] を並べずにこれで描く (太い線を 1 本ずつ描くと、角で段がつく)
+    pub fn polyline(&self, colour: u32, points: &[(i32, i32)]) {
+        let pen = self.dip.pen();
+        let mut device: Vec<DcPoint> = points
+            .iter()
+            .map(|&(x, y)| {
+                let (x, y) = self.at(x, y);
+                DcPoint::new(x, y)
+            })
+            .collect();
+        if let (true, [.., from, to]) = (pen > 1, points) {
+            // 最後の点を、線が通る最後の画素 (終点の 1 つ手前) に替える
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            let steps = dx.abs().max(dy.abs());
+            if steps == 0 {
+                device.pop();
+            } else if let Some(last) = device.last_mut() {
+                let back = (steps - 1) as f64 / steps as f64;
+                let px = |from: i32, delta: i32| {
+                    self.dip.pxf(from as f64 + delta as f64 * back).round() as i32
+                };
+                *last = DcPoint::new(self.cx + px(from.0, dx), self.cy + px(from.1, dy));
+            }
+        }
+        if device.len() < 2 {
+            return;
+        }
+        self.dc.set_pen(rgb(colour), pen, PenStyle::Solid);
+        self.dc.draw_lines(&device, 0, 0);
+    }
+
+    /// 細い線で囲んで中を塗った多角形 (頂点の画素を通る)
+    pub fn polygon(&self, edge: u32, fill: u32, points: &[(i32, i32)]) {
+        let device: Vec<DcPoint> = points
+            .iter()
+            .map(|&(x, y)| {
+                let (x, y) = self.at(x, y);
+                DcPoint::new(x, y)
+            })
+            .collect();
+        self.dc.set_pen(rgb(edge), self.dip.pen(), PenStyle::Solid);
+        self.dc.set_brush(rgb(fill), BrushStyle::Solid);
+        self.dc
+            .draw_polygon(&device, 0, 0, PolygonFillMode::OddEven);
+    }
+
+    /// 細い線で囲んだ矩形 (左上の画素 (x, y)、幅 w・高さ h)。`fill` があれば中を塗る
+    pub fn rect(&self, edge: u32, fill: Option<u32>, x: i32, y: i32, w: i32, h: i32) {
+        let (x1, y1) = self.at(x, y);
+        let (x2, y2) = self.at(x + w - 1, y + h - 1);
+        self.dc.set_pen(rgb(edge), self.dip.pen(), PenStyle::Solid);
+        match fill {
+            Some(fill) => self.dc.set_brush(rgb(fill), BrushStyle::Solid),
+            None => self.dc.set_brush(rgb(edge), BrushStyle::Transparent),
+        }
+        self.dc.draw_rectangle(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
+    }
+}
+
+/// × 印 (閉じるボタン)。中心 (cx, cy) から四隅へ `reach` DIP ずつ伸ばす (一辺は reach × 2 + 1)
+pub fn draw_cross(dc: &dyn DeviceContext, cx: i32, cy: i32, reach: i32, dip: Dip, colour: u32) {
+    let icon = Icon::new(dc, cx, cy, dip);
+    let r = reach;
+    icon.line(colour, (-r, -r), (r + 1, r + 1));
+    icon.line(colour, (-r, r), (r + 1, -r - 1));
 }
 
 /// 矩形に点が入っているか
