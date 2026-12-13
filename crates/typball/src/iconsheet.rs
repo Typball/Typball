@@ -7,8 +7,9 @@
 //!
 //! 手元のモニターの拡大率を変えずに、ほかの拡大率での絵を確かめるのに使う (アイコンは拡大率で線の太さと
 //! 座標の丸め方が変わるので、100% で整っていても 150% で崩れることがある)。描くのは本物の描画関数で、
-//! 描く先も本物と同じ GDI のビットマップなので、画素は実際のウィンドウと同じになる。ただし文字の大きさは
-//! 主モニターの拡大率のままなので、文字で描くアイコン (B・I・H など) は大きくならない。
+//! 描く先も本物と同じ GDI のビットマップなので、画素は実際のウィンドウと同じになる。ただし文字で描く
+//! アイコン (B・I・H、タブの M など) は、ポイント数を増やして近い大きさにしているだけで
+//! ([`theme::set_font_scale`])、本物とは 1px ほど違うことがある。
 //!
 //! 使い方は docs/testing.md の「アイコンを拡大率ごとに確かめる」
 
@@ -141,6 +142,7 @@ fn dump(path: &PathBuf, scales: &[f64]) -> Result<(), String> {
         for dip in dips {
             let cell = dip.px(CELL);
             let btn = dip.px(BTN);
+            theme::set_font_scale(dip.pxf(1.0));
             for (i, paint) in painters.iter().enumerate() {
                 let x = cell * i as i32 + (cell - btn) / 2;
                 let y = top + (cell - btn) / 2;
@@ -149,6 +151,7 @@ fn dump(path: &PathBuf, scales: &[f64]) -> Result<(), String> {
             }
             top += cell;
         }
+        theme::set_font_scale(1.0);
     }
     let data = bitmap.get_rgba_data().ok_or("pixels")?;
     if data.len() != (width * height * 4) as usize {

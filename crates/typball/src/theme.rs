@@ -5,6 +5,8 @@
 //! [`refresh`] で決めて覚えておき、描画のたびに [`ui`] / [`editor_dark`] / [`preview_dark`] で引く。
 //! ウィンドウ (wx の部品) の明暗は [`set_appearance`] で wx に指示する (起動時と設定の変更時)。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use wxdragon::dc::{Point as DcPoint, PolygonFillMode};
@@ -282,9 +284,11 @@ pub fn ui_font(bold: bool, italic: bool, delta_pt: i32) -> Option<Font> {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| SYSTEM_FONT_FACE.to_string());
     let base = system_font_size(system.as_ref());
+    let scale = FONT_SCALE.with(|scale| scale.get());
+    let point_size = ((base + delta_pt).clamp(5, 24) as f64 * scale).round() as i32;
     Font::builder()
         .with_face_name(&face)
-        .with_point_size((base + delta_pt).clamp(5, 24))
+        .with_point_size(point_size)
         .with_weight(if bold {
             FontWeight::Bold
         } else {
@@ -296,6 +300,18 @@ pub fn ui_font(bold: bool, italic: bool, delta_pt: i32) -> Option<Font> {
             FontStyle::Normal
         })
         .build()
+}
+
+thread_local! {
+    /// [`ui_font`] のポイント数に掛ける倍率 (アイコンの見本用。普段は 1)
+    static FONT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// [`ui_font`] の文字を `scale` 倍にする (アイコンの見本用)。ウィンドウに描く文字は wx がそのウィンドウの
+/// 拡大率に合わせて大きくするが、見本のビットマップに描く文字は大きくならないので、代わりにポイント数を
+/// 増やして近い大きさにする (ポイント数は整数なので、本物とは 1px ほど違うことがある)
+pub fn set_font_scale(scale: f64) {
+    FONT_SCALE.with(|current| current.set(scale));
 }
 
 /// OS の既定の GUI フォントのポイント数 (取れなければ 9)
@@ -468,6 +484,144 @@ impl<'a> Icon<'a> {
         }
         self.dc.draw_rectangle(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
     }
+}
+
+/// 矩形 (左上 (x, y)、幅 w・高さ h) の中央に、文字で描くアイコン (タブの "M"、アクションバーの "B" など) を
+/// 描く。`font` は `dc` に設定済みのフォント。
+///
+/// 中央に合わせるのは字の形 (実際に塗られる範囲) で、文字の幅 (送り幅) と行の高さではない。行の高さには
+/// 字の上下の余白が入っていて、その割合はフォントと大きさで変わる: 行の高さで合わせると、同じ "M" が
+/// 100% では台座の中央に見え、150% では 1.5px 下へ寄った (上の余白 7px・下 4px。2026-12-13、Windows 10)。
+/// 横も、送り幅は整数に丸められ、字の左右の余白も同じとは限らないので、字によって 1px 片側へ寄る
+/// (macOS の "M" は左へ寄っていた)
+pub fn draw_text_centred(
+    dc: &dyn DeviceContext,
+    text: &str,
+    font: Option<&Font>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let (tw, th) = dc.get_text_extent(text);
+    let (left, top) = match font.and_then(|font| ink_box(text, font, (tw, th))) {
+        Some(ink) => {
+            let (l, r) = (ink.left * tw as f64, ink.right * tw as f64);
+            let (t, b) = (ink.top * th as f64, ink.bottom * th as f64);
+            let left = ((w as f64 - (r - l)) / 2.0 - l).round() as i32;
+            // 余白が上下に割り切れないときは上へ寄せる (下へ寄せると、字が沈んで見える)
+            let top = ((h as f64 - (b - t)) / 2.0 - t - 0.5 - 1e-6).ceil() as i32;
+            (left, top)
+        }
+        None => ((w - tw) / 2, (h - th) / 2),
+    };
+    dc.draw_text(text, x + left, y + top);
+}
+
+/// 字の形 (実際に塗られる範囲) の四辺。描き始めの位置 (文字の左上) からの距離を、横は文字の幅 (送り幅)、
+/// 縦は行の高さに対する割合で持つ (測る DC と描く DC とで文字の大きさが違っても使えるように)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InkBox {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+}
+
+/// [`ink_box`] の結果の鍵: 文字列と、フォントの名前・ポイント数・太さ・傾き
+type InkKey = (String, String, i32, i32, i32);
+
+thread_local! {
+    static INK_BOXES: RefCell<HashMap<InkKey, Option<InkBox>>> = RefCell::new(HashMap::new());
+}
+
+/// `text` を `font` で描いたときの字の形。見えないビットマップに描いて画素を調べるので、文字列とフォント
+/// ごとに 1 回だけ測って覚えておく。`extent` は描く先の DC での文字の幅と行の高さ (ビットマップの大きさを
+/// 決めるのに使う)
+fn ink_box(text: &str, font: &Font, extent: (i32, i32)) -> Option<InkBox> {
+    let key = (
+        text.to_string(),
+        font.get_face_name(),
+        font.get_point_size(),
+        font.get_weight().as_i32(),
+        font.get_style().as_i32(),
+    );
+    if let Some(known) = INK_BOXES.with(|boxes| boxes.borrow().get(&key).copied()) {
+        return known;
+    }
+    let ink = measure_ink(text, font, extent);
+    INK_BOXES.with(|boxes| boxes.borrow_mut().insert(key, ink));
+    ink
+}
+
+fn measure_ink(text: &str, font: &Font, (tw, th): (i32, i32)) -> Option<InkBox> {
+    if tw <= 0 || th <= 0 {
+        return None;
+    }
+    // 測る DC の文字が描く先の 2 倍でも収まる大きさにし、左と上にも余白を取る
+    // (字が描き始めより左や上へ出てもよいように)
+    let (pad_x, pad_y) = (tw + 4, th / 2 + 4);
+    let (width, height) = (pad_x + tw * 2 + 4, pad_y + th * 2 + 4);
+    let mut bitmap = Bitmap::new(width, height)?;
+    let (advance, line) = {
+        let mut dc = MemoryDC::new();
+        dc.select_object(&mut bitmap);
+        dc.set_background(rgb(0x000000));
+        dc.clear();
+        dc.set_font(font);
+        dc.set_text_foreground(rgb(0xffffff));
+        dc.draw_text(text, pad_x, pad_y);
+        dc.get_text_extent(text)
+    };
+    let data = bitmap.get_rgba_data()?;
+    // ビットマップの画素数は、論理的な大きさの整数倍のことがある
+    let scale = ((data.len() / 4) as f64 / (width * height) as f64)
+        .sqrt()
+        .round() as usize;
+    let (columns, rows) = (width as usize * scale, height as usize * scale);
+    if advance <= 0 || line <= 0 || scale == 0 || columns * rows * 4 != data.len() {
+        return None;
+    }
+    let ((left, right), (top, bottom)) = ink_bounds(&data, columns)?;
+    let across = |px: f64| (px / scale as f64 - pad_x as f64) / advance as f64;
+    let down = |px: f64| (px / scale as f64 - pad_y as f64) / line as f64;
+    Some(InkBox {
+        left: across(left),
+        right: across(right),
+        top: down(top),
+        bottom: down(bottom),
+    })
+}
+
+/// 黒地に白で描いた RGBA の画像 (幅 `columns` 画素) で、白が載っている範囲: (左端, 右端) と (上端, 下端)
+/// (画素、小数)。端の列と行は、載っている濃さのぶんだけ内側から数える (輪郭のぼかしは、その列や行の
+/// 一部だけが塗られた印)
+fn ink_bounds(data: &[u8], columns: usize) -> Option<((f64, f64), (f64, f64))> {
+    let mut across = vec![0u8; columns];
+    let mut down = Vec::with_capacity(data.len() / (columns * 4).max(1));
+    for row in data.chunks_exact(columns * 4) {
+        let mut most_in_row = 0u8;
+        for (most, px) in across.iter_mut().zip(row.chunks_exact(4)) {
+            let shade = px[0].max(px[1]).max(px[2]);
+            *most = (*most).max(shade);
+            most_in_row = most_in_row.max(shade);
+        }
+        down.push(most_in_row);
+    }
+    Some((ink_range(&across)?, ink_range(&down)?))
+}
+
+/// 列 (または行) ごとのいちばん濃い値から、塗られている範囲の両端を求める
+fn ink_range(most: &[u8]) -> Option<(f64, f64)> {
+    // これより薄い列は塗られていないとみなす
+    const FAINT: f64 = 0.05;
+    let coverage: Vec<f64> = most.iter().map(|c| *c as f64 / 255.0).collect();
+    let first = coverage.iter().position(|c| *c > FAINT)?;
+    let last = coverage.iter().rposition(|c| *c > FAINT)?;
+    Some((
+        first as f64 + 1.0 - coverage[first],
+        last as f64 + coverage[last],
+    ))
 }
 
 /// × 印 (閉じるボタン)。中心 (cx, cy) から四隅へ `reach` DIP ずつ伸ばす (一辺は reach × 2 + 1)
@@ -648,5 +802,36 @@ pub fn pixel_scale(dc: &impl DeviceContext) -> i32 {
         whole as i32
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 黒地の画像 (幅 `columns`・高さ `rows`) に、画素ごとの濃さ `shades` ((列, 行, 濃さ)) で白を載せる
+    fn image(columns: usize, rows: usize, shades: &[(usize, usize, u8)]) -> Vec<u8> {
+        let mut data = vec![0u8; columns * rows * 4];
+        for &(column, row, shade) in shades {
+            let at = (row * columns + column) * 4;
+            data[at..at + 3].fill(shade);
+        }
+        data
+    }
+
+    #[test]
+    fn ink_bounds_count_partly_covered_edges() {
+        // 3〜6 列目・1〜2 行目がべた塗り: 左端 3.0、右端 7.0、上端 1.0、下端 3.0
+        let solid = image(10, 4, &[(3, 1, 255), (4, 1, 255), (5, 2, 255), (6, 2, 255)]);
+        assert_eq!(ink_bounds(&solid, 10), Some(((3.0, 7.0), (1.0, 3.0))));
+        // 端の列が半分だけ塗られていれば、そのぶん内側から数える (列の濃さは、どの行でもいちばん濃いところで見る)
+        let soft = image(10, 3, &[(2, 1, 51), (3, 1, 255), (4, 1, 255), (5, 1, 102)]);
+        let ((first, last), rows) = ink_bounds(&soft, 10).unwrap();
+        assert!((first - 2.8).abs() < 1e-9 && (last - 5.4).abs() < 1e-9);
+        assert_eq!(rows, (1.0, 2.0));
+        // ごく薄い画素は数えない。何も描かれていなければ None
+        let faint = image(10, 3, &[(1, 0, 5), (4, 2, 255)]);
+        assert_eq!(ink_bounds(&faint, 10), Some(((4.0, 5.0), (2.0, 3.0))));
+        assert_eq!(ink_bounds(&image(10, 3, &[]), 10), None);
     }
 }

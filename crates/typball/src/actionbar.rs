@@ -206,12 +206,22 @@ pub(crate) fn paint_glyph(dc: &dyn DeviceContext, action: Action, cx: i32, cy: i
     let pen = dip.pen();
     let fg = theme::ui().text;
     let text = |s: &str, bold: bool, italic: bool, delta: i32| {
-        if let Some(font) = theme::ui_font(bold, italic, delta) {
-            dc.set_font(&font);
+        let font = theme::ui_font(bold, italic, delta);
+        if let Some(font) = &font {
+            dc.set_font(font);
         }
         dc.set_text_foreground(rgb(fg));
-        let (w, h) = dc.get_text_extent(s);
-        dc.draw_text(s, cx - w / 2, cy - h / 2);
+        // 字の形の中心を (cx, cy) に合わせる (ほかの絵と同じ高さにそろう)
+        let half = d(12);
+        theme::draw_text_centred(
+            dc,
+            s,
+            font.as_ref(),
+            cx - half,
+            cy - half,
+            half * 2,
+            half * 2,
+        );
     };
     // 細い線 (100% で 1px) と、それで囲んだ矩形は、拡大率を変えても崩れないようにこの筆で描く
     let icon = Icon::new(dc, cx, cy, dip);
